@@ -231,7 +231,36 @@ class _WindowLifecycleMixin:
             QTimer.singleShot(0, lambda path=elf_path: self._start_initial_elf_load(path))
         else:
             self._finish_initial_workspace_load(synchronize_elf=False)
+        self._ai_bridge = None
+        if self.db.get_config("ai_bridge_enabled", "0") == "1":
+            QTimer.singleShot(0, self.start_ai_bridge)
         QTimer.singleShot(0, self._start_initial_backend_connection)
+
+    def start_ai_bridge(self):
+        if getattr(self, "_ai_bridge", None) is not None:
+            return
+        try:
+            from ...ai_bridge import AiBridge
+
+            bridge = AiBridge(self)
+            bridge.start()
+            self._ai_bridge = bridge
+            self.lbl_status_text.setToolTip(
+                f"AI 接口：{bridge.url} · 发现文件：{bridge.discovery_path}"
+            )
+            print(f"AI 接口已启动：{bridge.url}")
+        except Exception as exc:
+            print(f"AI 接口启动失败：{exc}")
+
+    def stop_ai_bridge(self):
+        bridge = getattr(self, "_ai_bridge", None)
+        if bridge is None:
+            return
+        self._ai_bridge = None
+        try:
+            bridge.stop()
+        except Exception:
+            pass
 
     def _start_initial_backend_connection(self):
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":

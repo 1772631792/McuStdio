@@ -40,6 +40,10 @@ class _WindowCloseMixin:
         """
         self._trace_close("force-close: start")
         self.backend_suspended = True
+        try:
+            self.stop_ai_bridge()
+        except Exception:
+            pass
         for timer_name in (
             "timer_table", "timer_plot", "timer_heartbeat", "elf_watch_timer",
             "workspace_save_timer",
@@ -188,6 +192,10 @@ class _WindowCloseMixin:
         # here can block forever after USB removal, so never hold the GUI close
         # event on the vendor DLL.
         self.jlink_native_instance = None
+        try:
+            self.stop_ai_bridge()
+        except Exception:
+            pass
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

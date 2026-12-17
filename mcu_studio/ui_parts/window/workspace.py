@@ -9,6 +9,7 @@ from ..common import (
     QMutexLocker,
     QPushButton,
     QTimer,
+    SampleHistoryWriter,
     QTreeWidgetItem,
     QVBoxLayout,
     Qt,
@@ -19,9 +20,35 @@ from ..common import (
     time,
 )
 from ..widgets import (
+    QCheckBox,
     QComboBox,
     QMessageBox,
 )
+
+
+def build_merged_csv_rows(snapshots):
+    """Build a wide CSV table: ``time_ms`` plus one column per variable.
+
+    ``snapshots`` uses the export dialog format
+    ``[(channel_index, variable_path, [(time_ms, value), ...]), ...]``.
+    Timestamps are rounded to 6 decimals (same as the single-variable merge)
+    and a timestamp missing a variable's value leaves that cell empty.
+    """
+    series = []
+    used_names = set()
+    for channel, path, rows in snapshots:
+        name = path
+        if name in used_names:
+            name = f"{path} (CH{channel + 1})"
+        used_names.add(name)
+        series.append((name, {round(float(t), 6): float(value) for t, value in rows}))
+    timeline = sorted({stamp for _name, mapping in series for stamp in mapping})
+    header = ["time_ms", *[name for name, _mapping in series]]
+    table = [
+        [stamp, *[mapping.get(stamp, "") for _name, mapping in series]]
+        for stamp in timeline
+    ]
+    return header, table
 
 
 class _WindowWorkspaceMixin:
@@ -333,6 +360,45 @@ class _WindowWorkspaceMixin:
             # File-watcher reloads are non-destructive because they can observe
             # an intermediate ELF while the linker is still replacing it.
 
+    def _start_history_writer(self):
+        writer = SampleHistoryWriter(self.db.path, self.db.active_profile_id, self)
+        self.history_writer = writer
+        writer.error_signal.connect(self._history_write_failed)
+        writer.start()
+
+    def clear_saved_history(self, confirm=True, notify=True):
+        """Clear stored waveform history for the active profile and shrink the DB."""
+        if confirm:
+            answer = QMessageBox.question(
+                self,
+                "清空历史采样数据",
+                "将删除当前配置档保存在数据库中的波形/采样历史数据，并压缩数据库文件。\n\n"
+                "当前屏幕上的实时波形、变量配置和绑定关系都会保留；此操作不可撤销。\n\n确定继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        writer = getattr(self, "history_writer", None)
+        if writer is not None:
+            writer.stop(wait_ms=1500)
+        try:
+            removed = self.db.clear_sample_history()
+        except Exception as exc:
+            if notify:
+                QMessageBox.warning(self, "清空历史采样数据失败", str(exc))
+            removed = None
+        finally:
+            self._start_history_writer()
+        if removed is not None and notify:
+            QMessageBox.information(
+                self,
+                "历史采样数据已清空",
+                f"已删除当前配置档的 {removed:,} 条历史采样记录，并压缩数据库文件。\n"
+                "当前屏幕波形不受影响，后续采样将继续记录。",
+            )
+        return removed
+
     def export_variable_csv(self, preferred_path=None):
         # Copy paired samples under the existing lock; dialogs and disk I/O never hold it.
         with QMutexLocker(self.buffer_mutex):
@@ -378,6 +444,12 @@ class _WindowWorkspaceMixin:
         details = QLabel()
         form.addRow("数据范围", details)
         layout.addLayout(form)
+        export_all = QCheckBox("合并导出全部变量（每列一个变量，按时间戳对齐）")
+        export_all.setChecked(len(snapshots) > 1)
+        export_all.setToolTip(
+            "勾选后第一列为 time_ms，其后每列对应一个绑定变量；同一时间戳只写一行，缺失值留空。"
+        )
+        layout.addWidget(export_all)
         note = QLabel("导出合并 SQLite 历史与当前内存尾部，包含相对时间（ms）和变量值。\n实时采样和后台历史写入会继续运行。")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -393,6 +465,13 @@ class _WindowWorkspaceMixin:
         save.clicked.connect(dialog.accept)
 
         def update_details(index):
+            if export_all.isChecked():
+                selector.setEnabled(False)
+                available = sum(1 for _channel, _path, rows in snapshots if rows)
+                details.setText(f"{available} 个变量可导出 · 按时间戳合并为多列")
+                save.setEnabled(available > 0)
+                return
+            selector.setEnabled(True)
             rows = snapshots[index][2]
             details.setText(
                 f"{len(rows):,} 个采样点 · {rows[0][0]:.3f}–{rows[-1][0]:.3f} ms"
@@ -401,8 +480,35 @@ class _WindowWorkspaceMixin:
             save.setEnabled(bool(rows))
 
         selector.currentIndexChanged.connect(update_details)
+        export_all.toggled.connect(lambda _checked: update_details(selector.currentIndex()))
         update_details(0)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if export_all.isChecked():
+            header, table = build_merged_csv_rows(snapshots)
+            if not table:
+                QMessageBox.information(self, "导出 CSV", "暂无采样数据。")
+                return
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "保存 CSV", f"all_variables_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+                "CSV 文件 (*.csv)"
+            )
+            if not filename:
+                return
+            if not filename.lower().endswith('.csv'):
+                filename += '.csv'
+            try:
+                with open(filename, 'w', newline='', encoding='utf-8-sig') as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    writer.writerows(table)
+            except (OSError, csv.Error) as exc:
+                QMessageBox.warning(self, "导出失败", f"无法保存 CSV 文件：\n{exc}")
+                return
+            QMessageBox.information(
+                self, "导出完成",
+                f"已导出 {len(snapshots)} 个变量、{len(table):,} 个时间点。\n{filename}"
+            )
             return
         channel, variable, rows = snapshots[selector.currentIndex()]
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', variable)[:100]

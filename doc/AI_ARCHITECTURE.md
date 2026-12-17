@@ -29,6 +29,8 @@ main.py
 
 `run_application()` 的职责：创建 `QApplication` → 应用主题 `DARK_STYLE` → 打开 `LiveWatchDB` → `LoginConfigDialog.exec()` → 连接成功则构造 `MCUStudioWindow` 并 `show()`；窗口通过 `session_closed("config" | "exit")` 决定回到配置页还是退出进程。
 
+若当前配置档勾选了 AI 接入（`ai_bridge_enabled=1`），`MCUStudioWindow.__init__` 末尾会用 `QTimer.singleShot(0, start_ai_bridge)` 启动 `mcu_studio/ai_bridge.py` 的回环 HTTP 服务（默认 8765，自动换端口，写 `%TEMP%\mcu_studio_bridge.json`）。请求经 `_Dispatcher` queued 信号切回 GUI 线程执行；关闭路径调用 `stop_ai_bridge()` 停止服务。细节见 `doc/AI_BRIDGE.md`。
+
 ---
 
 ## 2. 模块分层与依赖方向
@@ -41,6 +43,7 @@ mcu_studio/
 ├─ core.py              # ELF 数据库、配置、探针发现、OpenOCD 进程
 ├─ spectrum.py          # FFT 计算
 ├─ workers.py           # 全部 QThread 后台任务
+├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 doc/AI_BRIDGE.md）
 ├─ ui.py                # 门面（re-export；build.py 要求此文件存在）
 └─ ui_parts/
    ├─ __init__.py

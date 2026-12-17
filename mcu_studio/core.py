@@ -149,8 +149,21 @@ def discover_jlink_directories(preferred="", current=""):
     commander = shutil.which("JLink.exe")
     if commander:
         candidates.append(os.path.dirname(commander))
-    for base in filter(None, (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"))):
-        segger = Path(base) / "SEGGER"
+    # Probe SEGGER locations on every local fixed drive, not only the system
+    # drive referenced by ProgramFiles: J-Link is often installed on D:.
+    segger_program_dirs = [
+        Path(base) for base in filter(
+            None, (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"))
+        )
+    ]
+    for drive_root in fixed_drive_roots():
+        drive = Path(drive_root)
+        segger_program_dirs.extend((drive / "Program Files", drive / "Program Files (x86)"))
+        candidates.append(drive / "SEGGER" / "JLink")
+        if (drive / "SEGGER").is_dir():
+            candidates.extend(sorted((drive / "SEGGER").glob("JLink*"), reverse=True))
+    for base in segger_program_dirs:
+        segger = base / "SEGGER"
         candidates.append(segger / "JLink")
         if segger.is_dir():
             candidates.extend(sorted(segger.glob("JLink*"), reverse=True))
@@ -205,7 +218,12 @@ def fixed_drive_roots():
 
 
 def scan_debugger_installations(stop_requested=None, progress=None):
-    """Search fixed disks for OpenOCD and J-Link from a background thread."""
+    """Search every local fixed disk for OpenOCD and J-Link from a background thread.
+
+    A shallow pass over all drives runs first (Program Files, SEGGER folders at
+    the drive root and similar layouts), then a full walk.  This matters when a
+    probe tool lives on D: and the dialog closes long before a full C: walk ends.
+    """
     stop_requested = stop_requested or (lambda: False)
     openocd_paths = []
     jlink_paths = []
@@ -214,10 +232,64 @@ def scan_debugger_installations(stop_requested=None, progress=None):
     skipped_names = {
         "$recycle.bin", "system volume information", "windows", "winsxs",
         "node_modules", ".git", "__pycache__", ".cache", "temp", "tmp",
+        "appdata",
     }
     visited = 0
     last_report = 0
-    for drive in fixed_drive_roots():
+    shallow_depth = 3
+
+    def report(force=False, drive=""):
+        nonlocal last_report
+        if not progress:
+            return
+        if force or visited - last_report >= 2500:
+            last_report = visited
+            progress(list(jlink_paths), list(openocd_paths), visited, drive)
+
+    def inspect(root, filenames):
+        lower_files = {name.casefold(): name for name in filenames}
+        openocd_name = lower_files.get("openocd.exe")
+        if openocd_name:
+            candidate = os.path.normpath(os.path.join(root, openocd_name))
+            key = os.path.normcase(candidate)
+            if key not in openocd_seen:
+                openocd_seen.add(key)
+                openocd_paths.append(candidate)
+        if "jlink_x64.dll" in lower_files or "jlinkarm.dll" in lower_files:
+            candidate = os.path.normpath(root)
+            key = os.path.normcase(candidate)
+            if key not in jlink_seen:
+                try:
+                    jlink_dll_path(candidate)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    jlink_seen.add(key)
+                    jlink_paths.append(candidate)
+        return bool(openocd_name)
+
+    drives = fixed_drive_roots()
+    # Pass 1: shallow search on every drive (root + three directory levels).
+    for drive in drives:
+        base = drive.rstrip("\\/")
+        for root, directories, filenames in os.walk(drive, topdown=True, followlinks=False):
+            if stop_requested():
+                return jlink_paths, openocd_paths
+            relative = "" if root == drive else os.path.relpath(root, base)
+            depth = 0 if relative in ("", ".") else relative.count(os.sep) + 1
+            if depth >= shallow_depth:
+                directories[:] = []
+            else:
+                directories[:] = [
+                    name for name in directories
+                    if name.casefold() not in skipped_names and not name.startswith("$Windows.~")
+                ]
+            visited += 1
+            if inspect(root, filenames) or visited - last_report >= 2500:
+                report(force=True, drive=drive)
+        report(force=True, drive=drive)
+    # Pass 2: full walk (skipped directories stayed untouched, e.g. AppData).
+    for drive in drives:
         for root, directories, filenames in os.walk(drive, topdown=True, followlinks=False):
             if stop_requested():
                 return jlink_paths, openocd_paths
@@ -226,28 +298,8 @@ def scan_debugger_installations(stop_requested=None, progress=None):
                 if name.casefold() not in skipped_names and not name.startswith("$Windows.~")
             ]
             visited += 1
-            lower_files = {name.casefold(): name for name in filenames}
-            openocd_name = lower_files.get("openocd.exe")
-            if openocd_name:
-                candidate = os.path.normpath(os.path.join(root, openocd_name))
-                key = os.path.normcase(candidate)
-                if key not in openocd_seen:
-                    openocd_seen.add(key)
-                    openocd_paths.append(candidate)
-            if "jlink_x64.dll" in lower_files or "jlinkarm.dll" in lower_files:
-                candidate = os.path.normpath(root)
-                key = os.path.normcase(candidate)
-                if key not in jlink_seen:
-                    try:
-                        jlink_dll_path(candidate)
-                    except (OSError, ValueError):
-                        pass
-                    else:
-                        jlink_seen.add(key)
-                        jlink_paths.append(candidate)
-            if progress and (visited - last_report >= 2500 or openocd_name):
-                last_report = visited
-                progress(list(jlink_paths), list(openocd_paths), visited, drive)
+            if inspect(root, filenames) or visited - last_report >= 2500:
+                report(force=True, drive=drive)
     if progress:
         progress(list(jlink_paths), list(openocd_paths), visited, "")
     return jlink_paths, openocd_paths
@@ -1006,3 +1058,21 @@ class LiveWatchDB:
             (self.active_profile_id, session_id, variable),
         )
         return self.cursor.fetchall()
+
+    def clear_sample_history(self, profile_id=None, vacuum=True):
+        """Delete stored waveform history for one profile without touching config."""
+        target = self.active_profile_id if profile_id is None else int(profile_id)
+        self.cursor.execute(
+            "SELECT COUNT(*) FROM sample_history WHERE profile_id=?", (target,)
+        )
+        removed = int(self.cursor.fetchone()[0])
+        self.cursor.execute(
+            "DELETE FROM sample_history WHERE profile_id=?", (target,)
+        )
+        self.conn.commit()
+        if vacuum:
+            try:
+                self.conn.execute("VACUUM")
+            except sqlite3.Error:
+                pass
+        return removed

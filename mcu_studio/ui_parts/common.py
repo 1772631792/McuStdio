@@ -21,7 +21,8 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QFormLayout, QCheckBox as _QCheckBox, QSplitter, QTextEdit,
                              QRadioButton, QButtonGroup, QTabWidget, QFrame, QTabBar,
                              QStyle, QStyleOptionButton, QProgressBar, QSlider, QScrollArea,
-                             QSpinBox, QInputDialog, QAbstractItemView)
+                             QSpinBox, QInputDialog, QAbstractItemView, QGridLayout,
+                             QTableWidget, QTableWidgetItem)
 from PyQt6.QtCore import (QTimer, Qt, QEvent, pyqtSignal, QVariantAnimation, QMutex,
                           QMutexLocker, QPointF, QRectF, QSize, QThread, QEventLoop,
                           QMimeData)

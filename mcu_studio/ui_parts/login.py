@@ -204,6 +204,17 @@ class LoginConfigDialog(QDialog):
         log_layout.addWidget(self.lbl_openocd_reset_hint)
         form.addRow("调试日志", log_field)
 
+        ai_section = QLabel("AI 接入")
+        ai_section.setObjectName("sectionTitle")
+        form.addRow(ai_section)
+        self.ai_bridge_checkbox = QCheckBox("开启 AI 接入（本机 HTTP + MCP，自动选端口）")
+        self.ai_bridge_checkbox.setToolTip(
+            "勾选后进入工作站自动启动本机控制接口：默认 127.0.0.1:8765，占用时自动换空闲端口。\n"
+            "端口与访问令牌写入 %TEMP%\\mcu_studio_bridge.json，其他 AI 可通过 HTTP 或 MCP 直接调用；\n"
+            "开启后 AI 拥有与本软件相同的权限（读取、写值、烧录、复位、清空历史、导出、关闭等）。"
+        )
+        form.addRow("AI 接口", self.ai_bridge_checkbox)
+
         layout.addLayout(form)
         status_panel = QFrame()
         status_panel.setObjectName("statusPanel")
@@ -662,6 +673,7 @@ class LoginConfigDialog(QDialog):
         saved_targ = self.db.get_config("last_target_cfg")
         if saved_targ: self._set_combo_config_value(self.target_combo, saved_targ)
         self.log_checkbox.setChecked(self.db.get_config("show_openocd_log", "0") == "1")
+        self.ai_bridge_checkbox.setChecked(self.db.get_config("ai_bridge_enabled", "0") == "1")
 
     def handle_connect(self):
         if hasattr(self, 'detect_timer'): self.detect_timer.stop()
@@ -705,6 +717,9 @@ class LoginConfigDialog(QDialog):
         self.db.save_config("elf_path", self.config.elf_path)
         self.db.save_config("backend_mode", self.config.backend_mode)
         self.db.save_config("theme_mode", self.config.theme_mode)
+        self.db.save_config(
+            "ai_bridge_enabled", "1" if self.ai_bridge_checkbox.isChecked() else "0"
+        )
         if self.config.backend_mode == "OPENOCD":
             self.db.save_config("openocd_exe", self.config.openocd_exe)
             self.db.save_config("last_interface_cfg", self.config.interface)

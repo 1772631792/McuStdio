@@ -1,4 +1,4 @@
-# AI 协作入口（McuStudio V2.5.5）
+# AI 协作入口（McuStudio V2.5.6）
 
 > 给 AI 助手和新协作者的入口文档。需要完整细节时读 [`doc/AI_ARCHITECTURE.md`](doc/AI_ARCHITECTURE.md)。
 > 本文只讲**代码在哪、谁调谁、什么不能改**，不重复用户功能说明（那部分在 [`Readme.md`](Readme.md)）。
@@ -32,6 +32,7 @@ mcu_studio/
 ├─ core.py              # ELF/DWARF、数据库、配置、探针发现、OpenOCD 进程
 ├─ spectrum.py          # FFT 纯计算
 ├─ workers.py           # 全部 QThread 后台任务
+├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 doc/AI_BRIDGE.md）
 ├─ ui.py                # 门面（re-export + __all__）
 └─ ui_parts/
    ├─ common.py         # 统一导入层（标准库/Qt/core/workers/spectrum）+ 常量
@@ -163,3 +164,11 @@ python main.py --self-test report.json
 | ELF 解析 | `ui_parts/window/elf.py`、`core.ElfDatabase` |
 | 布局持久化 | `ui_parts/window/workspace.py`、`core.LiveWatchDB` |
 | 关闭/退出 | `ui_parts/window/close.py` |
+
+## 9. AI 接入（本机 HTTP + MCP）
+
+- 登录页勾选“开启 AI 接入”后，配置键 `ai_bridge_enabled=1` 存入 `config_cache`；`MCUStudioWindow.__init__` 末尾通过 `QTimer.singleShot(0, self.start_ai_bridge)` 启动 `mcu_studio/ai_bridge.py` 的 `AiBridge`；关闭路径（`_force_close_from_titlebar` 和优雅关闭）都会调用 `stop_ai_bridge()`。
+- 默认监听 `127.0.0.1:8765`，占用时自动换端口；端口、令牌、PID、版本写入 `%TEMP%\mcu_studio_bridge.json`。
+- 每个 HTTP 请求经 `_Dispatcher` 的 queued 信号切回 GUI 线程执行，复用现有窗口方法；数据库和 Qt 对象只从 GUI 线程访问。
+- 端点列表与客户端见 [`doc/AI_BRIDGE.md`](doc/AI_BRIDGE.md)；命令行客户端 `tools/mcu_agent.py`；零依赖 stdio MCP 服务器 `tools/mcp_mcu_studio.py`（20 个工具）。
+- 权限不设限制（可写值、烧录、复位、清空历史、关闭程序），只靠回环绑定和发现文件中的令牌保护。修改关闭/启动逻辑时保持 `start_ai_bridge()/stop_ai_bridge()` 的配对调用。

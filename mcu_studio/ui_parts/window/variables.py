@@ -99,6 +99,7 @@ class _WindowVariablesMixin:
             export_action.setEnabled(path in self.ch_paths)
             menu.addSeparator()
 
+        history_action = menu.addAction("清空历史采样数据…")
         m_del = menu.addAction("删除整组变量及其子成员")
         act = menu.exec(tree.viewport().mapToGlobal(pos))
 
@@ -114,6 +115,8 @@ class _WindowVariablesMixin:
             self.remove_variable_root(root_item, tree)
         elif export_action is not None and act == export_action:
             self.export_variable_csv(path)
+        elif act == history_action:
+            self.clear_saved_history()
         elif slider_action is not None and act == slider_action:
             if inline_slider:
                 self.configure_inline_slider(tree, item, inline_slider)
@@ -125,33 +128,49 @@ class _WindowVariablesMixin:
     def bind_tree_item_to_channel(self, plot_idx, item):
         path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
         v_type = item.text(1)
-        all_db_vars = {x[0]: (x[2], x[3]) for x in self.db.get_all_vars()}
-        if path not in all_db_vars: return
-        offset, base_var = all_db_vars[path]
-        absolute_address = self.resolve_saved_variable_address(path, offset, base_var)
-        if absolute_address is None: return
-        
-        locker = QMutexLocker(self.buffer_mutex)
-        if path in self.ch_paths:
-            sample_idx = self.ch_paths.index(path)
-            self.ch_types[sample_idx] = v_type
-            self.ch_addrs[sample_idx] = hex(absolute_address)
-        else:
-            self.ch_paths.append(path)
-            self.ch_types.append(v_type)
-            self.ch_addrs.append(hex(absolute_address))
-            self.ch_buffers.append([])
-            self.ch_time_stamps.append([])
-        if path not in self.plot_active_paths[plot_idx]:
-            self.plot_active_paths[plot_idx].append(path)
-        del locker
+        try:
+            self.bind_variable_name_to_channel(path, plot_idx, v_type)
+        except ValueError:
+            pass
 
+    def bind_variable_name_to_channel(self, path, plot_idx, v_type=None):
+        """Bind a watch-list variable by name to CH1/CH2/CH3 (GUI or AI bridge)."""
+        if not 0 <= int(plot_idx) < 3:
+            raise ValueError("channel must be CH1..CH3")
+        plot_idx = int(plot_idx)
+        row = next((item for item in self.db.get_all_vars() if item[0] == path), None)
+        if row is None:
+            raise ValueError(f"variable is not in the watch list: {path}")
+        _name, db_type, offset, base_var, _tab_idx = row
+        absolute_address = self.resolve_saved_variable_address(path, offset, base_var)
+        if absolute_address is None:
+            raise ValueError(f"cannot resolve address for {path} (ELF loaded?)")
+        v_type = v_type or db_type
+        with QMutexLocker(self.buffer_mutex):
+            if path in self.ch_paths:
+                sample_idx = self.ch_paths.index(path)
+                self.ch_types[sample_idx] = v_type
+                self.ch_addrs[sample_idx] = hex(absolute_address)
+            else:
+                self.ch_paths.append(path)
+                self.ch_types.append(v_type)
+                self.ch_addrs.append(hex(absolute_address))
+                self.ch_buffers.append([])
+                self.ch_time_stamps.append([])
+            if path not in self.plot_active_paths[plot_idx]:
+                self.plot_active_paths[plot_idx].append(path)
         self._curve_color(path)
         self.clear_measurements()
         self.refresh_ui_channel_bar()
         self.reset_canvas_adapt_ranges()
         self.schedule_workspace_save()
         self.restart_sampling_thread()
+        return {
+            "name": path,
+            "channel": int(plot_idx + 1),
+            "address": hex(absolute_address),
+            "type": v_type,
+        }
 
     def unbind_channel(self, ch_idx, restart=True):
         locker = QMutexLocker(self.buffer_mutex)
@@ -187,6 +206,7 @@ class _WindowVariablesMixin:
                 else (f"CH{i+1}  {paths[0]}" if len(paths) == 1 else f"CH{i+1}  {len(paths)} 条曲线")
             )
             labels[i].setToolTip("\n".join(paths))
+        self._refresh_measurement_detail()
 
     @staticmethod
     def format_channel_value(value):

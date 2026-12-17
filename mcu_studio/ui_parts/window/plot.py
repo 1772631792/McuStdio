@@ -2,10 +2,15 @@
 
 from ..common import (
     DEFAULT_FFT_SETTINGS,
+    QAbstractItemView,
     QColor,
     QDialog,
     QDoubleValidator,
+    QFont,
     QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QIcon,
     QLabel,
@@ -17,7 +22,11 @@ from ..common import (
     QPointF,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
     Qt,
     WINDOW_LABELS,
     analyze_spectrum,
@@ -36,6 +45,80 @@ from ..widgets import (
     QMessageBox,
     RoundedMenu,
 )
+
+
+def compute_interval_statistics(values):
+    """Mean/variance/extremes for one variable inside the selected interval."""
+    array = np.asarray(values, dtype=float)
+    if array.size == 0:
+        return {}
+    maximum = float(np.max(array))
+    minimum = float(np.min(array))
+    return {
+        "count": int(array.size),
+        "mean": float(np.mean(array)),
+        "std": float(np.std(array)),
+        "variance": float(np.var(array)),
+        "min": minimum,
+        "max": maximum,
+        "peak_to_peak": maximum - minimum,
+        "first": float(array[0]),
+        "last": float(array[-1]),
+    }
+
+
+def compute_step_response_metrics(times, values, step_from, step_to):
+    """Classic step-response numbers from a sampled segment.
+
+    ``step_from`` / ``step_to`` are user-supplied set values.  Rising and
+    falling steps both work because progress is normalised with the signed
+    amplitude.  Returns ``None`` when the segment is too short or the set
+    values are identical.
+    """
+    stamps = np.asarray(times, dtype=float)
+    samples = np.asarray(values, dtype=float)
+    if stamps.size < 2 or samples.size != stamps.size:
+        return None
+    amplitude = float(step_to) - float(step_from)
+    if not np.isfinite(amplitude) or abs(amplitude) < 1e-12:
+        return None
+    progress = (samples - float(step_from)) / amplitude
+    start = float(stamps[0])
+
+    def crossing(threshold):
+        hits = np.flatnonzero(progress >= threshold)
+        return float(stamps[int(hits[0])]) - start if hits.size else None
+
+    delay_time = crossing(0.5)
+    t10 = crossing(0.1)
+    t90 = crossing(0.9)
+    rise_time = (t90 - t10) if (t10 is not None and t90 is not None) else None
+
+    peak_index = int(np.argmax(progress))
+    peak_time = float(stamps[peak_index]) - start
+    overshoot = max(0.0, (float(progress[peak_index]) - 1.0) * 100.0)
+
+    out_of_band = np.flatnonzero(np.abs(progress - 1.0) > 0.02)
+    if out_of_band.size == 0:
+        settling_time = 0.0
+    elif int(out_of_band[-1]) >= samples.size - 1:
+        settling_time = None
+    else:
+        settling_time = float(stamps[int(out_of_band[-1]) + 1]) - start
+
+    tail_size = max(1, samples.size // 10)
+    steady_state = float(np.mean(samples[-tail_size:]))
+    return {
+        "rise_time_ms": rise_time,
+        "delay_time_ms": delay_time,
+        "peak_time_ms": peak_time,
+        "overshoot_pct": overshoot,
+        "settling_time_ms": settling_time,
+        "steady_state": steady_state,
+        "steady_error": steady_state - float(step_to),
+        "peak_value": float(np.max(samples)),
+        "min_value": float(np.min(samples)),
+    }
 
 
 class _WindowPlotMixin:
@@ -98,6 +181,7 @@ class _WindowPlotMixin:
             self.lbl_measurement_result.setText(
                 "测量：请点击第一个采样点" if self.measurement_mode else "测量：未开启"
             )
+        self._refresh_measurement_detail()
 
     def _nearest_visible_sample(self, plot_idx, scene_pos, max_distance=34.0):
         """Return the visible sample closest to a scene click in screen pixels."""
@@ -160,6 +244,7 @@ class _WindowPlotMixin:
         if not points:
             line.setData([], [])
             dots.setData([], [])
+            self._refresh_measurement_detail()
             return
         x_values = [point[0] for point in points]
         y_values = [point[1] for point in points]
@@ -171,15 +256,429 @@ class _WindowPlotMixin:
                 f"P1 · CH{points[0][2] + 1}   t {points[0][0]:.2f} ms   y {points[0][1]:.6g}"
             )
             self.lbl_measurement_result.setToolTip(points[0][3])
+            self._refresh_measurement_detail()
             return
-        first, second = points
+        # Always order the two points left-to-right on the time axis, no matter
+        # which one the user clicked first.
+        first, second = sorted(points[:2], key=lambda point: float(point[0]))
         delta_x = second[0] - first[0]
         delta_y = second[1] - first[1]
-        line.setData(x_values, y_values)
+        line.setData([first[0], second[0]], [first[1], second[1]])
         self.lbl_measurement_result.setText(
             f"Δt {delta_x:+.2f} ms    ΔY {delta_y:+.6g}"
         )
         self.lbl_measurement_result.setToolTip(f"P1: {first[3]}\nP2: {second[3]}")
+        self._refresh_measurement_detail()
+
+    def _measurement_panel_style(self):
+        if self.is_dark_theme:
+            return {
+                "bg": "#1c1c1e", "card": "#242426", "border": "#3a3a3c",
+                "text": "#f2f2f7", "muted": "#98989f", "accent": "#0a84ff",
+                "alt": "#202022",
+            }
+        return {
+            "bg": "#f2f2f7", "card": "#ffffff", "border": "#d1d1d6",
+            "text": "#1c1c1e", "muted": "#636366", "accent": "#007aff",
+            "alt": "#f7f8fa",
+        }
+
+    def open_measurement_detail(self, plot_idx=0):
+        """Open the non-modal measurement panel; point picking keeps working."""
+        plot_idx = int(plot_idx)
+        if self.plot_modes[plot_idx] == "fft":
+            self.set_plot_mode(plot_idx, "time")
+        self._measurement_detail_plot = plot_idx
+        if not self.measurement_mode:
+            self.toggle_measurement_mode(True)
+        dialog = getattr(self, "_measurement_detail_dialog", None)
+        if dialog is None:
+            dialog = self._build_measurement_detail_dialog()
+            self._measurement_detail_dialog = dialog
+        dialog.show()
+        self._refresh_measurement_detail()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _build_measurement_detail_dialog(self):
+        colors = self._measurement_panel_style()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("测量分析")
+        dialog.setModal(False)
+        dialog.setMinimumWidth(1180)
+        dialog.resize(1320, 560)
+        dialog.setStyleSheet(
+            f"QDialog {{ background-color: {colors['bg']}; }}"
+            f"QLabel {{ color: {colors['text']}; background: transparent; font-size: 14px; }}"
+            f"QLabel#measureKey {{ color: {colors['muted']}; font-size: 14px; }}"
+            f"QLabel#measureValue {{ color: {colors['text']}; font-size: 16px; font-weight: 700; "
+            f"font-family: Consolas, 'Cascadia Mono', monospace; }}"
+            f"QLabel#measureHint {{ color: {colors['muted']}; font-size: 13px; }}"
+            f"QTabWidget::pane {{ border: 1px solid {colors['border']}; border-radius: 12px; "
+            f"background-color: {colors['card']}; top: -1px; }}"
+            f"QTabBar::tab {{ background: transparent; color: {colors['muted']}; border: 1px solid transparent; "
+            f"border-radius: 8px; padding: 8px 20px; font-size: 15px; font-weight: 600; margin-right: 4px; }}"
+            f"QTabBar::tab:selected {{ color: {colors['text']}; background-color: {colors['card']}; "
+            f"border-color: {colors['border']}; }}"
+            f"QTabBar::tab:hover {{ color: {colors['text']}; }}"
+            f"QTableWidget {{ background-color: transparent; border: 0; "
+            f"alternate-background-color: {colors['alt']}; }}"
+            f"QTableWidget::item {{ padding: 4px 8px; border-bottom: 1px solid {colors['border']}; }}"
+            f"QHeaderView::section {{ background-color: transparent; color: {colors['muted']}; border: 0; "
+            f"border-bottom: 1px solid {colors['border']}; padding: 8px 10px; font-size: 13px; font-weight: 700; }}"
+            f"QLineEdit {{ background-color: {colors['bg']}; color: {colors['text']}; "
+            f"border: 1px solid {colors['border']}; border-radius: 7px; padding: 5px 9px; "
+            f"font-size: 15px; font-family: Consolas, 'Cascadia Mono', monospace; }}"
+            f"QLineEdit:disabled {{ color: {colors['muted']}; }}"
+            f"QPushButton {{ background-color: {colors['card']}; color: {colors['text']}; "
+            f"border: 1px solid {colors['border']}; border-radius: 7px; padding: 6px 14px; font-size: 14px; }}"
+            f"QPushButton:hover {{ border-color: {colors['accent']}; }}"
+        )
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("测量分析")
+        title.setStyleSheet(f"font-size: 19px; font-weight: 700; color: {colors['text']};")
+        header.addWidget(title)
+        header.addStretch()
+        self._measure_detail_curve = QComboBox()
+        self._measure_detail_curve.setMinimumWidth(220)
+        header.addWidget(self._measure_detail_curve)
+        layout.addLayout(header)
+
+        self._measure_detail_hint = QLabel("")
+        self._measure_detail_hint.setObjectName("measureHint")
+        self._measure_detail_hint.setWordWrap(True)
+        layout.addWidget(self._measure_detail_hint)
+
+        tabs = QTabWidget()
+        self._measure_detail_tabs = tabs
+
+        interval_page = QWidget()
+        interval_layout = QVBoxLayout(interval_page)
+        interval_layout.setContentsMargins(10, 10, 10, 10)
+        interval_layout.setSpacing(8)
+        table = QTableWidget(0, 11)
+        self._measure_detail_table = table
+        table.setHorizontalHeaderLabels(
+            ["变量", "通道", "采样点", "均值", "标准差", "方差",
+             "最小值", "最大值", "峰峰值", "首值", "末值"]
+        )
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setDefaultSectionSize(42)
+        table.setMinimumHeight(300)
+        header_view = table.horizontalHeader()
+        header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header_view.setStretchLastSection(False)
+        for column, width in enumerate([200, 56, 72, 110, 110, 110, 110, 110, 110, 116, 116]):
+            table.setColumnWidth(column, width)
+        interval_layout.addWidget(table)
+        tabs.addTab(interval_page, "区间测量")
+
+        step_page = QWidget()
+        step_layout = QVBoxLayout(step_page)
+        step_layout.setContentsMargins(14, 12, 14, 12)
+        step_layout.setSpacing(10)
+        inputs = QHBoxLayout()
+        inputs.setSpacing(10)
+        from_label = QLabel("设定初值")
+        from_label.setObjectName("measureKey")
+        inputs.addWidget(from_label)
+        self._measure_detail_step_from = QLineEdit()
+        self._measure_detail_step_from.setPlaceholderText("如 0.0")
+        inputs.addWidget(self._measure_detail_step_from, 1)
+        inputs.addSpacing(12)
+        to_label = QLabel("设定终值")
+        to_label.setObjectName("measureKey")
+        inputs.addWidget(to_label)
+        self._measure_detail_step_to = QLineEdit()
+        self._measure_detail_step_to.setPlaceholderText("如 1.0")
+        inputs.addWidget(self._measure_detail_step_to, 1)
+        step_layout.addLayout(inputs)
+
+        self._measure_detail_step_hint = QLabel("")
+        self._measure_detail_step_hint.setObjectName("measureHint")
+        self._measure_detail_step_hint.setWordWrap(True)
+        step_layout.addWidget(self._measure_detail_step_hint)
+
+        step_keys = ["上升时间 10%→90%", "延迟时间 0→50%", "峰值时间",
+                     "超调量", "调节时间 ±2%", "稳态值", "稳态误差"]
+        step_grid = QGridLayout()
+        step_grid.setHorizontalSpacing(16)
+        step_grid.setVerticalSpacing(8)
+        step_grid.setColumnStretch(0, 1)
+        step_grid.setColumnStretch(1, 2)
+        step_grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._measure_detail_step = {}
+        for row, key in enumerate(step_keys):
+            key_label = QLabel(key)
+            key_label.setObjectName("measureKey")
+            value_label = QLabel("—")
+            value_label.setObjectName("measureValue")
+            value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            step_grid.addWidget(key_label, row, 0)
+            step_grid.addWidget(value_label, row, 1)
+            self._measure_detail_step[key] = value_label
+        step_layout.addLayout(step_grid)
+        step_layout.addStretch(1)
+        tabs.addTab(step_page, "阶跃响应")
+        tabs.setCurrentIndex(0)
+        layout.addWidget(tabs, 1)
+
+        footer = QHBoxLayout()
+        tip = QLabel("在波形上点击两个采样点设置区间（左→右自动排序），面板与列表会自动重算；面板打开时仍可操作波形。")
+        tip.setObjectName("measureHint")
+        tip.setWordWrap(True)
+        footer.addWidget(tip, 1)
+        close_button = QPushButton("关闭")
+        close_button.clicked.connect(dialog.hide)
+        footer.addWidget(close_button)
+        layout.addLayout(footer)
+
+        self._measure_detail_loading = False
+        self._measure_detail_curve.currentTextChanged.connect(
+            lambda _text: self._refresh_measurement_detail()
+        )
+        self._measure_detail_tabs.currentChanged.connect(
+            lambda index: self._measurement_detail_tab_changed(index)
+        )
+        self._measure_detail_step_from.textChanged.connect(
+            lambda _text: self._refresh_measurement_detail()
+        )
+        self._measure_detail_step_to.textChanged.connect(
+            lambda _text: self._refresh_measurement_detail()
+        )
+        return dialog
+
+    def _measurement_detail_tab_changed(self, index):
+        if getattr(self, "_measure_detail_loading", False):
+            return
+        if index == 1:
+            combo = self._measure_detail_curve
+            if combo.currentData() is None and combo.count() > 1:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(1)
+                combo.blockSignals(False)
+        self._refresh_measurement_detail()
+
+    def _measurement_series(self, path, start_ms, end_ms):
+        with QMutexLocker(self.buffer_mutex):
+            try:
+                channel = self.ch_paths.index(path)
+            except ValueError:
+                return None, None
+            times = np.asarray(self.ch_time_stamps[channel], dtype=float)
+            values = np.asarray(self.ch_buffers[channel], dtype=float)
+        if start_ms is None or times.size == 0:
+            return times, values
+        low = int(np.searchsorted(times, float(start_ms), side="left"))
+        high = int(np.searchsorted(times, float(end_ms), side="right"))
+        low = max(0, min(low, times.size))
+        high = max(low, min(high, times.size))
+        return times[low:high], values[low:high]
+
+    @staticmethod
+    def _format_measurement_value(value, digits=6):
+        return "—" if value is None else f"{value:.{digits}g}"
+
+    def _set_step_detail_metrics(self, metrics):
+        labels = getattr(self, "_measure_detail_step", None)
+        if not labels:
+            return
+        if metrics is None:
+            for label in labels.values():
+                label.setText("—")
+            return
+
+        def time_text(value):
+            return "—" if value is None else f"{value:.2f} ms"
+
+        labels["上升时间 10%→90%"].setText(time_text(metrics["rise_time_ms"]))
+        labels["延迟时间 0→50%"].setText(time_text(metrics["delay_time_ms"]))
+        labels["峰值时间"].setText(time_text(metrics["peak_time_ms"]))
+        labels["超调量"].setText(f"{metrics['overshoot_pct']:.2f} %")
+        labels["调节时间 ±2%"].setText(time_text(metrics["settling_time_ms"]))
+        labels["稳态值"].setText(f"{metrics['steady_state']:.6g}")
+        labels["稳态误差"].setText(f"{metrics['steady_error']:+.6g}")
+
+    def _fill_measurement_table(self, target_paths, start_ms, end_ms, has_interval, colors):
+        table = self._measure_detail_table
+        channel_map = {}
+        for slot, active in enumerate(getattr(self, "plot_active_paths", [])):
+            for path in active:
+                channel_map.setdefault(path, [])
+                label = f"CH{slot + 1}"
+                if label not in channel_map[path]:
+                    channel_map[path].append(label)
+        fmt = self._format_measurement_value
+
+        def stats_text(value):
+            return fmt(value, 5)
+        any_data = False
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(target_paths))
+            for row_index, path in enumerate(target_paths):
+                times, values = self._measurement_series(path, start_ms, end_ms)
+                cells = ["—"] * 11
+                cells[0] = f"● {path}"
+                cells[1] = "/".join(channel_map.get(path, [])) or "—"
+                if times is not None and times.size:
+                    any_data = True
+                    stats = compute_interval_statistics(values)
+                    cells[2] = f"{stats['count']:,}"
+                    cells[3] = stats_text(stats["mean"])
+                    cells[4] = stats_text(stats["std"])
+                    cells[5] = stats_text(stats["variance"])
+                    cells[6] = stats_text(stats["min"])
+                    cells[7] = stats_text(stats["max"])
+                    cells[8] = stats_text(stats["peak_to_peak"])
+                    cells[9] = stats_text(stats["first"])
+                    cells[10] = stats_text(stats["last"])
+                for column, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    if column >= 2:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                        font = QFont("Consolas", 12)
+                        font.setBold(column >= 3)
+                    else:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                        font = QFont()
+                        font.setPointSize(11)
+                        font.setBold(column == 0)
+                    item.setFont(font)
+                    if column == 0:
+                        item.setForeground(QColor(self._curve_color(path)))
+                    elif column == 1:
+                        item.setForeground(QColor(colors["muted"]))
+                    table.setItem(row_index, column, item)
+        finally:
+            table.setUpdatesEnabled(True)
+        return any_data
+
+    def _refresh_measurement_detail(self):
+        dialog = getattr(self, "_measurement_detail_dialog", None)
+        if dialog is None or not dialog.isVisible():
+            return
+        if getattr(self, "_measure_detail_loading", False):
+            return
+        self._measure_detail_loading = True
+        try:
+            colors = self._measurement_panel_style()
+            plot_idx = int(getattr(self, "_measurement_detail_plot", 0) or 0)
+            combo = self._measure_detail_curve
+            paths = []
+            for active in getattr(self, "plot_active_paths", []):
+                for path in active:
+                    if path in self.ch_paths and path not in paths:
+                        paths.append(path)
+            if not paths:
+                paths = [path for path in self.ch_paths if path]
+            entries = []
+            if len(paths) > 1:
+                entries.append((f"全部变量（{len(paths)}）", None))
+            entries.extend((path, path) for path in paths)
+            listed = [(combo.itemText(index), combo.itemData(index)) for index in range(combo.count())]
+            if listed != entries:
+                combo.blockSignals(True)
+                previous = combo.currentData()
+                combo.clear()
+                for label, data in entries:
+                    combo.addItem(label, data)
+                target = next(
+                    (index for index, (_label, data) in enumerate(entries) if data == previous),
+                    0,
+                )
+                combo.setCurrentIndex(target if entries else -1)
+                combo.blockSignals(False)
+            selected = combo.currentData()
+            if selected is None and len(paths) > 1:
+                target_paths = list(paths)
+            else:
+                target_paths = [selected] if selected else []
+            target_paths = [path for path in target_paths if path]
+            points = self.measurement_points[plot_idx] if plot_idx < len(self.measurement_points) else []
+            if len(points) >= 2:
+                bounds = sorted(float(point[0]) for point in points[:2])
+                start_ms, end_ms = bounds[0], bounds[1]
+                has_interval = True
+            else:
+                start_ms = end_ms = None
+                has_interval = False
+            if not target_paths:
+                self._measure_detail_hint.setText(
+                    "当前没有勾选显示的通道变量；请先把变量绑定到 CH1–CH3。"
+                )
+                self._measure_detail_table.setRowCount(0)
+                self._set_step_detail_metrics(None)
+                return
+            interval_text = (
+                f"区间 {start_ms:.2f} → {end_ms:.2f} ms（按左→右排序）"
+                if has_interval else "未选满两个测量点，先按全部数据统计"
+            )
+            self._measure_detail_hint.setText(
+                f"{interval_text} · 切换测量点自动重算 · 变量数：{len(target_paths)}"
+            )
+            any_data = self._fill_measurement_table(
+                target_paths, start_ms, end_ms, has_interval, colors
+            )
+            if not any_data:
+                self._measure_detail_hint.setText(
+                    self._measure_detail_hint.text() + " · 暂无采样数据（开始采样后自动显示）"
+                )
+
+            step_labels = self._measure_detail_step
+            from_field = self._measure_detail_step_from
+            to_field = self._measure_detail_step_to
+            step_context = None
+            if selected:
+                times, values = self._measurement_series(selected, start_ms, end_ms)
+                if times is not None and times.size:
+                    step_context = (times, values)
+            if step_context is None:
+                from_field.setEnabled(False)
+                to_field.setEnabled(False)
+                self._measure_detail_step_hint.setText(
+                    "请在右上角选择单个变量（当前为“全部变量”）；阶跃响应按单变量计算。"
+                )
+                self._set_step_detail_metrics(None)
+            else:
+                from_field.setEnabled(True)
+                to_field.setEnabled(True)
+                times, values = step_context
+                from_text = from_field.text().strip()
+                to_text = to_field.text().strip()
+                if not from_text and not to_text:
+                    from_text = self._format_measurement_value(float(values[0]))
+                    to_text = self._format_measurement_value(float(values[-1]))
+                    for field, text in ((from_field, from_text), (to_field, to_text)):
+                        field.blockSignals(True)
+                        field.setText(text)
+                        field.blockSignals(False)
+                try:
+                    step_from = float(from_text)
+                    step_to = float(to_text)
+                except ValueError:
+                    self._measure_detail_step_hint.setText(
+                        f"{selected} · 设定初值/终值需为数字。"
+                    )
+                    self._set_step_detail_metrics(None)
+                    return
+                self._measure_detail_step_hint.setText(
+                    f"{selected} · 按设定值 {step_from:g} → {step_to:g} 计算（切换测量点自动重算）"
+                )
+                metrics = compute_step_response_metrics(times, values, step_from, step_to)
+                self._set_step_detail_metrics(metrics)
+        finally:
+            self._measure_detail_loading = False
 
     def _save_fft_state(self):
         state = {
@@ -884,12 +1383,15 @@ class _WindowPlotMixin:
         measure_action.setCheckable(True)
         measure_action.setChecked(self.measurement_mode)
         measure_action.setEnabled(self.plot_modes[plot_idx] == "time")
+        detail_action = menu.addAction("测量分析（区间统计 / 阶跃响应）…")
+        detail_action.setEnabled(self.plot_modes[plot_idx] == "time")
         adapt_action = menu.addAction("自动适应当前波形")
         adapt_action.setEnabled(self.plot_modes[plot_idx] == "time")
         clear_action = menu.addAction("清除测量标记")
         clear_action.setEnabled(any(self.measurement_points))
         menu.addSeparator()
         export_action = menu.addAction("导出采样 CSV…")
+        clear_history_action = menu.addAction("清空历史采样数据…")
         chosen = menu.exec(pw.mapToGlobal(pos))
         if chosen == time_action:
             self.set_plot_mode(plot_idx, "time")
@@ -899,12 +1401,16 @@ class _WindowPlotMixin:
             self.configure_fft(plot_idx)
         elif chosen == measure_action:
             self.toggle_measurement_mode(measure_action.isChecked())
+        elif chosen == detail_action:
+            self.open_measurement_detail(plot_idx)
         elif chosen == adapt_action:
             self.start_canvas_auto_adapt()
         elif chosen == clear_action:
             self.clear_measurements()
         elif chosen == export_action:
             self.export_variable_csv()
+        elif chosen == clear_history_action:
+            self.clear_saved_history()
 
     def set_plot_channel_visible(self, path, plot_idx, visible):
         active_paths = self.plot_active_paths[plot_idx]

@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.5.5
+# MCU Live Watch Studio V2.5.6
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.5.5 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.5.6 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,16 +18,17 @@
 
 ## 目录
 
-- [V2.5.5 重点更新](#v255-重点更新)
+- [V2.5.6 重点更新](#v256-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
 - [调试后端与探针](#调试后端与探针)
 - [数据保存与多项目配置](#数据保存与多项目配置)
 - [连接、烧录与退出安全](#连接烧录与退出安全)
+- [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.5.5 重点更新
+## V2.5.6 重点更新
 
 - 代码结构重构：`ui.py` 拆分为门面 + `ui_parts/` 子包，按职责分为 15 个模块，运行功能不变。
 - 主窗口由 8 个职责 Mixin 组合，变量树、波形、采样、烧录等代码各自独立，便于定位和修改。
@@ -35,23 +36,29 @@
 - 退出前先尽力断开后端：停止采样标志、关闭 TCL socket、终止本软件启动的 OpenOCD，并在后台线程最多 350 ms 内关闭 J-Link，随后由系统回收句柄。
 - 返回配置的优雅关闭保留，并有约 2 秒重试上限和强制退出兜底；关闭诊断日志写入 `%TEMP%\mcu_shutdown_trace.log`。
 - 新增 [AI 协作入口](AI.md) 和 [AI 代码地图](doc/AI_ARCHITECTURE.md)，记录模块关系、线程模型和完整调用链。
-- 变量监视、波形、FFT、滑动调节和烧录流程与 V2.4 保持一致，数据库和配置无需迁移。
+- 测量分析面板改版：采用两个选项卡，默认“区间测量”，另一页“阶跃响应”。“区间测量”用宽表格一行一个变量列出（变量、通道、采样点、均值、标准差、方差、最小值、最大值、峰峰值、首值、末值），汇总 CH1–CH3 所有勾选显示的变量便于对比；切换测量点自动重算。“阶跃响应”按单个变量和自定义设定初值/终值计算全部指标。窗口可拉宽，深/浅主题自适应，面板打开时仍可操作波形选点。
+- 波形和变量树右键新增“清空历史采样数据…”，删除当前配置档的历史波形/采样记录并压缩数据库；不影响配置、变量绑定和当前屏幕波形。
+- 调试器扫描覆盖所有本地固定盘（含 D 盘等非系统盘）：快速检测各盘常见 SEGGER 位置，全盘扫描先浅层后深度。
+- 多变量 CSV 合并导出：第一列 `time_ms`，之后每列一个变量，按时间戳对齐，缺失值留空。
+- 数据库结构未变化，V2.5.5 保存的配置数据库可直接使用。
+- 新增 AI 接入：配置页勾选“开启 AI 接入”后进入工作站自动启动本机 HTTP 接口（默认 `127.0.0.1:8765`，占用时自动换空闲端口），发现文件 `%TEMP%\mcu_studio_bridge.json` 提供端口与访问令牌；AI 可通过 HTTP 或配套 MCP 服务器读值、写值、控制采样、绑定通道、烧录、复位、导出 CSV、清空历史和关闭程序。
 
-完整版本变化见 [V2.5.5 发布说明](doc/releases/RELEASE_NOTES_V2.5.5.md)和[更新记录](doc/releases/CHANGELOG.md)。
+完整版本变化见 [V2.5.6 发布说明](doc/releases/RELEASE_NOTES_V2.5.6.md)和[更新记录](doc/releases/CHANGELOG.md)。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.5.5 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.5) 提供三个附件：
+[MCU Live Watch Studio V2.5.6 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.6) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.5/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.5.5.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.5/Mcu_Studio_Portable_v2.5.5.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.5/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境 | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.5.6.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/Mcu_Studio_Portable_v2.5.6.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境 | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.5.5.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.5.6.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -190,6 +197,11 @@ Mcu_Studio/
 - 冻结后十字光标和数据标签吸附最近的真实采样点。
 - 两点测量自动冻结波形，给出时间差 `Δt` 和数值差 `ΔY`。
 - 测量结果固定在底部状态栏，不遮挡曲线。
+- 波形右键可打开非模态“测量分析”面板，顶部两个选项卡：默认“区间测量”用宽表列出所有通道勾选显示的变量（每行一个变量，标注所属 CH，按曲线颜色区分），方便横向对比均值、标准差、方差、最小/最大值、峰峰值、首/末值；“阶跃响应”页可按自定义设定初值/终值计算上升时间、延迟时间、峰值时间、超调量、调节时间、稳态误差。切换测量点或通道勾选时自动重算；两个测量点始终按时间左→右排序，面板打开时仍可继续在波形上选点。
+
+![测量分析面板（区间统计与阶跃响应）](assets/screenshots/v2-measurement-step.png)
+
+![测量分析面板（全部变量区间统计）](assets/screenshots/v2-measurement-stats.png)
 - 暂停后仍可切换时域/频域、修改 FFT 参数和检查当前缓存。
 
 ![冻结后的光标读数](assets/screenshots/waveform-cursor.png)
@@ -200,6 +212,8 @@ Mcu_Studio/
 - 后台线程把每个变量最高约 200 Hz 的长期历史批量写入 SQLite，不会逐点阻塞界面。
 - 历史总量自动限制在约 100 万行，避免数据库无限增长。
 - CSV 导出会合并数据库历史和内存中的最新尾部，并按时间去重。
+- 多个绑定变量可以一次合并导出到一个 CSV：第一列是 `time_ms`，之后每列对应一个变量，按时间戳对齐，缺失值留空。
+- 波形/变量树右键“清空历史采样数据…”只删除当前配置档数据库中的波形/采样历史并压缩数据库文件，配置档、变量绑定和实时波形不受影响；V2.5.5 及更早版本保存的配置数据库结构不变，可直接沿用。
 - 正常关闭数据库后会清理 SQLite WAL/SHM 边车文件，持久状态保持为一个主数据库。
 
 ### 工作区自动恢复
@@ -231,8 +245,9 @@ Mcu_Studio/
 ### 调试工具发现
 
 - 启动配置页只加载已保存路径和随程序提供的 OpenOCD，不会自动扫描整个磁盘。
-- 点击“扫描电脑”后才检查 PATH、注册表、常见安装目录和本机固定磁盘。
-- 扫描在后台进行，不遍历网络磁盘、回收站和明显的依赖/系统目录。
+- 点击“扫描电脑”后先检查 PATH、注册表、各本地固定盘（含 D 盘等非系统盘）的常见 SEGGER/OpenOCD 位置，再在后台遍历全部固定盘。
+- 全盘扫描会先在每个盘的浅层常见目录找一遍，再深度遍历，避免系统盘扫描耗时导致其他盘还没扫到就结束。
+- 扫描在后台进行，不遍历网络磁盘、回收站和明显的依赖/系统目录（如 AppData、临时目录）。
 - 找到的 `openocd.exe` 和匹配当前程序位数的 J-Link DLL 会加入可编辑下拉框并保存。
 
 > Windows 使用 SEGGER J-Link 时，优先选择 J-Link 原生模式。遇到 `LIBUSB_ERROR_NOT_SUPPORTED` 不要随意替换 SEGGER 官方 USB 驱动。
@@ -292,6 +307,115 @@ Mcu_Studio/
 - 使用 MCU Live Watch Studio 做运行中的连续变量观察、在线参数整定、波形/FFT、CSV 留存和现场复测。
 - 工程不需要迁移，也不需要增加专用通信协议；只需提供匹配固件的 ELF/AXF 和可访问目标的探针。
 
+## AI 接入教程（HTTP + MCP）
+
+开启后，其他 AI（Claude Desktop、Cursor、Codex、脚本或 curl）可以直接操作正在运行的工作站，与本机界面共享同一份变量、波形和数据库，无需额外的串口或插件。
+
+![登录页 AI 接入开关](assets/screenshots/v2-ai-bridge-login.png)
+
+### 第 1 步：在登录页勾选开关
+
+1. 启动程序，在登录/配置页找到 **AI 接入** 下的复选框 **“开启 AI 接入（本机 HTTP + MCP，自动选端口）”**；
+2. 勾选后照常点击“连接并进入工作站”。该状态按配置档保存到配置表（`ai_bridge_enabled`），下次打开自动生效；
+3. 进入工作站后程序自动在 `127.0.0.1` 上启动控制接口：
+   - 默认端口 `8765`，被占用时自动尝试 `8766–8784`，仍占用则使用系统空闲端口；
+   - 实际端口、访问令牌（token）、进程号写入发现文件 `%TEMP%\mcu_studio_bridge.json`；
+   - 退出或“返回配置”时自动停止接口并删除发现文件。
+
+### 第 2 步：确认发现文件
+
+```powershell
+Get-Content (Join-Path $env:TEMP "mcu_studio_bridge.json")
+```
+
+内容示例：
+
+```json
+{
+  "url": "http://127.0.0.1:8765",
+  "port": 8765,
+  "token": "3f2a...",
+  "pid": 12345,
+  "version": "2.5.6"
+}
+```
+
+### 第 3 步：选择接入方式
+
+**方式 A：命令行客户端（推荐，自动读取发现文件和令牌）**
+
+```powershell
+python .\tools\mcu_agent.py status
+python .\tools\mcu_agent.py variables
+python .\tools\mcu_agent.py values --names g_cnt_val,g_cnt
+python .\tools\mcu_agent.py samples --names g_cnt_val --since-ms 1000 --until-ms 5000
+```
+
+**方式 B：HTTP 直接调用（PowerShell）**
+
+```powershell
+$info = Get-Content (Join-Path $env:TEMP "mcu_studio_bridge.json") | ConvertFrom-Json
+$headers = @{ "X-MCU-Token" = $info.token }
+
+Invoke-RestMethod -Headers $headers "$($info.url)/status"
+Invoke-RestMethod -Headers $headers "$($info.url)/values?names=g_cnt_val"
+Invoke-RestMethod -Method Post -Headers $headers -ContentType "application/json" `
+  -Body '{"name":"g_cnt_val","value":1.25}' "$($info.url)/write"
+```
+
+**方式 C：MCP 服务器（Claude Desktop / Cursor 等直接作为工具调用）**
+
+在 MCP 客户端配置中加入：
+
+```json
+{
+  "mcpServers": {
+    "mcu-studio": {
+      "command": "python",
+      "args": ["D:/path/to/McuStdio/tools/mcp_mcu_studio.py"]
+    }
+  }
+}
+```
+
+协议为 stdio JSON-RPC，共 20 个工具：`mcu_status`、`mcu_list_variables`、`mcu_read_values`、`mcu_read_samples`、`mcu_write_variable`、`mcu_write_memory`、`mcu_read_memory`、`mcu_add_watch`、`mcu_bind_channel`、`mcu_unbind_channel`、`mcu_start_sampling`、`mcu_stop_sampling`、`mcu_set_sample_rate`、`mcu_connect`、`mcu_disconnect`、`mcu_flash`、`mcu_reset`、`mcu_export_csv`、`mcu_clear_history`、`mcu_close_app`。MCP 进程每次调用都会重新读取发现文件，程序重启或端口变化后无需重启 MCP。
+
+### 第 4 步：常用操作示例
+
+| 想做什么 | 命令行 | HTTP 端点 |
+| --- | --- | --- |
+| 查看状态、通道和最新值 | `python tools\mcu_agent.py status` | `GET /status` |
+| 读取变量最新值 | `values --names a,b` | `GET /values?names=a,b` |
+| 读取完整采样表 | `samples --names a --since-ms 0` | `GET /samples?...` |
+| 写入调试值 | `write g_cnt_val 1.25` | `POST /write` |
+| 按地址读写内存 | `memory-read 0x20000000 16`、`memory-write ...` | `POST /memory/read`、`POST /memory/write` |
+| 添加监视变量/绑定通道 | `watch g_cnt_val`、`bind g_cnt_val 1` | `POST /watch`、`POST /channel/bind` |
+| 启动/停止采样、调频率 | `sampling-start`、`sampling-stop`、`rate 1000` | `POST /sampling/*` |
+| 连接/断开调试后端 | `connect`、`disconnect` | `POST /session/*` |
+| 烧录固件 | `flash D:\app\build\app.elf` | `POST /flash` |
+| 复位运行并重连 | `reset` | `POST /reset` |
+| 合并导出多变量 CSV | `export-csv --all --path D:\data\run.csv` | `POST /export/csv` |
+| 清空历史采样数据 | `clear-history` | `POST /history/clear` |
+| 关闭程序 | `close` | `POST /app/close` |
+
+一次典型的 AI 调试流程：
+
+```powershell
+python .\tools\mcu_agent.py status                         # 确认后端已连接
+python .\tools\mcu_agent.py values --names g_cnt_val       # 读取当前值
+python .\tools\mcu_agent.py write g_cnt_val 1.25           # 写入测试值
+python .\tools\mcu_agent.py samples --names g_cnt_val --since-ms 0
+python .\tools\mcu_agent.py export-csv --all --path D:\data\step_test.csv
+```
+
+### 第 5 步：权限与注意事项
+
+- 勾选后 **AI 拥有与本软件完全相同的权限**，不设操作限制：可写值、烧录、复位、清空历史、关闭程序；
+- 接口只绑定 `127.0.0.1`，所有请求必须携带 `X-MCU-Token`（或 `?token=` / `Authorization: Bearer`），令牌来自发现文件，其他机器无法访问；
+- 未勾选时零监听；可以在不同配置档分别控制；
+- 每个请求都会切回界面线程执行；界面卡住时请求在超时后返回错误；
+- 全部端点、请求/响应格式、MCP 工具 schema 见 [AI 接入文档](doc/AI_BRIDGE.md)。
+
 ## 源码运行、校验与打包
 
 ### 从源码运行
@@ -336,11 +460,20 @@ python .\build_portable.py
 
 ### 上传 GitHub Release
 
+推荐使用根目录的 `release.py`（直接调用 GitHub API 上传 `dist/` 产物并生成/更新 `SHA256SUMS.txt`）：
+
+```powershell
+python .\release.py --dry-run   # 检查令牌、产物与连通性
+python .\release.py             # 创建/更新 v2.5.6 Release 并上传附件
+```
+
+旧的可视化上传工具仍然可用：
+
 ```powershell
 python .\tools\upload_github_release.py
 ```
 
-工具会从 `origin` 自动识别仓库，弹窗选择 Markdown 发布说明和多个附件，然后创建或更新 Release。同名附件默认替换，凭据优先读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 Git Credential Manager，不会把 Token 写入仓库。
+两者都会从 `origin` 自动识别仓库；同名附件默认替换，凭据优先读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 Git Credential Manager，不会把 Token 写入仓库。
 
 ## 项目结构与文档
 
@@ -349,26 +482,29 @@ McuStdio/
 ├─ main.py                       # 应用入口
 ├─ build.py                      # 单文件版构建入口
 ├─ build_portable.py             # 内置 OpenOCD 的便携版构建入口
+├─ release.py                    # 一键创建/更新 GitHub Release 并上传产物
 ├─ AI.md                         # AI 协作入口：模块关系与调用链
 ├─ mcu_studio/                   # 程序实现
 │  ├─ core.py                    # ELF/DWARF、数据库、配置、探针发现
 │  ├─ workers.py                 # 全部后台线程
 │  ├─ spectrum.py                # FFT 计算
+│  ├─ ai_bridge.py               # 本机 HTTP 控制接口（AI 接入）
 │  ├─ ui.py                      # UI 门面（re-export）
 │  └─ ui_parts/                  # UI 实现：主题、控件、对话框、窗口 Mixin
 ├─ assets/                       # 图标与 README 截图
 ├─ runtime/OpenOCD/              # 内置 OpenOCD 与 cfg
-├─ tools/                        # 校验和 Release 上传工具
+├─ tools/                        # 校验、AI 客户端/MCP 与 Release 上传工具
 └─ doc/                          # 精简专题、构建、测试与版本文档
 ```
 
 - [精简文档目录](doc/README.md)
 - [AI 协作入口](AI.md)
 - [AI 代码地图](doc/AI_ARCHITECTURE.md)
+- [AI 接入（HTTP + MCP）](doc/AI_BRIDGE.md)
 - [连接与后端](doc/02-连接与后端.md)
 - [变量监视与波形](doc/03-变量监视与波形.md)
 - [构建与发布](doc/06-构建与发布.md)
 - [回归测试矩阵](doc/09-回归测试矩阵.md)
-- [V2.5.5 发布说明](doc/releases/RELEASE_NOTES_V2.5.5.md)
+- [V2.5.6 发布说明](doc/releases/RELEASE_NOTES_V2.5.6.md)
 
 第三方运行库和工具保留各自许可证。

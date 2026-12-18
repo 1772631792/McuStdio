@@ -29,8 +29,11 @@ main.py                         # 唯一进程入口（--self-test 离屏自检�
 | 文件 | 约束 |
 | --- | --- |
 | `mcu_studio/ui.py` | **门面**：只做 re-export。`build.py` 强制要求它存在，不能删除/改名/改成包 |
-| `build.py` / `build_portable.py` | 外部构建脚本；`packaging/Mcu_Studio.spec` 用静态 `Analysis` 追踪 import |
-| `tools/validate_project.py` | 无硬件回归校验；通过 `ui.<name>` 访问公开名字 |
+| `build.py` / `build_portable.py` | 外部构建脚本；`packaging/Mcu_Studio.spec` 用静态 `Analysis` 追踪 import，`hiddenimports` 另含 `pylink`、`elftools`、`mcu_studio.ai_bridge` 与 `mcp.*`、`mcu_studio.ui_parts.mcp_dialog` |
+| `tools/validate_project.py` | 无硬件回归校验；通过 `ui.<name>` 访问公开名字。500 组组合场景的实现在 `tools/regression_matrix.py`，由它调用 |
+| `tools/regression_matrix.py` | 500 组组合场景（工作流/数值/队列/发现四张矩阵）的真正实现处 |
+
+`main.py` 三分支：`--mcp` → `mcp.server.main()`（stdio MCP）；`--self-test [报告路径]` → 离屏自检（含校验 MCP 工具数为 20、跑一次 MCP stdio 握手）；无参数 → GUI。`--mcp` 判断优先于 `--self-test`。
 
 **新增模块必须用静态 `from .x import y`**，否则 PyInstaller 收集不到。
 
@@ -52,6 +55,7 @@ mcu_studio/
    ├─ sliders.py        # 滑条辅助函数与控件
    ├─ login.py          # 登录/配置窗口
    ├─ mcp_dialog.py     # AI 接入：MCP 客户端配置与连通性检测对话框
+   ├─ titlebar.py       # 系统标题栏 DWM 深色着色与主题跟随（事件过滤器）
    └─ window/
       ├─ window.py      # MCUStudioWindow（组合 Mixin + 信号 + 类常量）
       ├─ lifecycle.py   # __init__ / init_ui / 标签页 / 键盘
@@ -75,6 +79,8 @@ class MCUStudioWindow(
     _WindowLifecycleMixin, ..., _WindowCloseMixin,   # Mixin 在前
     QMainWindow,                                     # 必须最后
 ):
+    SLIDER_CONTROL_ROLE = ...
+    POINTER_CHILD_ROLE = ...                  # 变量树指针子节点 DataRole
     variable_write_result = pyqtSignal(...)   # 信号只能定义在最终类
     session_closed = pyqtSignal(str)
 ```
@@ -100,29 +106,45 @@ main.py → run_application()
 
 ```
 restart_sampling_thread（sampling.py）
-└─ HighSpeedSamplingWorker（workers.py）  [持 jlink_lock 读内存]
-   └─ data_received → handle_high_speed_data（sampling.py）
-      ├─ buffer_mutex 内写 latest_values / ch_buffers
-      └─ history_writer.submit（SQLite 后台）
-timer_plot(30ms) → update_plot_canvas（plot.py）→ _display_plot_data
-timer_table(200ms) → low_speed_tree_refresh（sampling.py）→ LowSpeedReadWorker
+└─ HighSpeedSamplingWorker（workers.py）  [持 jlink_lock 读内存，512 点或 25ms 刷一次]
+   ├─ data_received → _handle_sampling_batch（源校验 + worker.ack_batch 流控）
+   │  └─ handle_high_speed_data（sampling.py）
+   │     ├─ buffer_mutex 内写 latest_values / ch_buffers / ch_time_stamps
+   │     ├─ 每 5ms 采样一行 → history_writer.submit（SQLite 后台）
+   │     └─ 缓冲区按 32MB 预算裁剪：capacity = max(40000, 32MB/(通道数*16)),
+   │        keep = max(40000, capacity*4/5)（不是固定 25000）
+   ├─ table_signal → _handle_sampling_table → _apply_table_results（表格可见行读）
+   ├─ rate_signal / pacing_signal → 状态栏采样率/节拍
+   └─ warning_signal / link_lost → 告警与断链处理
+timer_plot(30ms) → update_plot_canvas（plot.py）
+   └─ _combine_plot_series → _plot_envelope（实时 1600–6000 点/通道，按画布宽度自适应）
+      注：_display_plot_data 是遗留死代码，新路径不再调用
+timer_table(50ms) → low_speed_tree_refresh（sampling.py）
+   └─ 主路径：worker.set_table_requests(..., 0.05) → table_signal
+      （rotating_batch 每轮 512 个；LowSpeedReadWorker 仅无统一 worker 时回退）
+HistoryQueryWorker（plot.py 历史回看）→ result_ready → _plot_history_finished（max_points=4096）
 ```
 
 ### 5.3 变量写值
 
 ```
 滑条/双击 → queue_variable_write（variables.py）
-└─ VariableWriteWorker.submit（workers.py，按 key 合并）
-   └─ memory_write8/16/32（持 jlink_lock）→ _variable_write_finished
+├─ variable_write_spec（SHF_WRITE 段检查）→ 固件一致性确认 → 按类型编码
+└─ VariableWriteWorker.submit(key, address, data, value=None)（workers.py，按 key 合并）
+   └─ _jlink_write_fast / _jlink_write_safe（持 jlink_lock，memory_write32 快写或 halt 读改写 + 回读校验）
+      └─ finished_signal(str,int,bool,str,object) → _variable_write_finished → variable_write_result
 ```
 
-### 5.4 烧录（J-Link）
+### 5.4 烧录（J-Link / OpenOCD）
 
 ```
 flash_elf_by_user（backend.py）
-├─ 停采样 + _close_native_link_async（释放句柄）
-├─ _start_pending_flash → ElfFlashWorker（JLink.exe）
-└─ handle_flash_finished → reload_elf_symbols（elf.py）→ restart_sampling_thread（sampling.py）
+├─ OpenOCD 模式 → _flash_elf_with_openocd → OpenOcdFlashWorker → handle_openocd_flash_finished
+└─ J-Link 模式：
+   ├─ 校验 ELF/JLink.exe/Flash loader + cancel_pending() + 停采样 + 释放句柄
+   ├─ _close_native_link_async(old_link, next_action="flash") → _native_link_closed
+   ├─ _start_pending_flash → ElfFlashWorker（JLink.exe）
+   └─ handle_flash_finished → reload_elf_symbols(source="flash")（elf.py）→ restart_sampling_thread（sampling.py）
 ```
 
 ### 5.5 关闭
@@ -130,14 +152,17 @@ flash_elf_by_user（backend.py）
 ```
 closeEvent（close.py）
 ├─ _closing_for_config=False（X / Alt+F4 / 任务栏 / 任何内部 close）
-│  └─ _force_close_from_titlebar()
-│     ├─ 停 UI 定时器、标记采样/写值线程停止（不 join）
+│  └─ _force_close_from_titlebar(event)
+│     ├─ stop_ai_bridge()
+│     ├─ 停 5 个定时器（timer_table/plot/heartbeat、elf_watch、workspace_save）
+│     ├─ 标记采样/低速/写值线程 running=False（不 join）
 │     ├─ 关 TCL socket、终止本软件启动的 OpenOCD
-│     ├─ daemon 线程持 jlink_lock 关 J-Link（≤350 ms）
-│     └─ os._exit(0)   # 系统回收句柄，探针随进程释放
+│     ├─ daemon 线程持 jlink_lock 关 J-Link（acquire 0.3s + join 0.35s）
+│     ├─ app.quit() → os._exit(0)（离屏自检时跳过 os._exit）
+│     └─ 系统回收句柄，探针随进程释放
 └─ _closing_for_config=True（仅“返回配置”）
    ├─ save_workspace_state()（可能等 SQLite 写锁）
-   └─ 停线程 → 异步关句柄 → 2 秒上限 → 回配置页
+   └─ 停线程 → 异步关句柄 → 8 次×250ms 上限 → stop_ai_bridge → 回配置页
 ```
 
 诊断：`%TEMP%\mcu_shutdown_trace.log`。没有 `closeEvent` 行说明 GUI 线程在事件到达前已被阻塞；有行但停在某步说明该步阻塞。
@@ -156,7 +181,7 @@ closeEvent（close.py）
 
 ```bash
 python -m compileall -q mcu_studio
-python tools/validate_project.py      # 约 7 秒，含 500 组组合场景
+python tools/validate_project.py      # 含 500 组组合场景（实现在 tools/regression_matrix.py）
 python -m unittest discover -s mcp/tests -v   # MCP 协议、工具与客户端配置
 python main.py --self-test report.json
 ```
@@ -168,6 +193,7 @@ python main.py --self-test report.json
 | 想改 | 文件 |
 | --- | --- |
 | 样式/颜色 | `ui_parts/theme.py` |
+| 系统标题栏深色着色/主题跟随 | `ui_parts/titlebar.py` |
 | 基础控件、消息框 | `ui_parts/widgets.py` |
 | 登录/探针扫描 | `ui_parts/login.py`、`workers.DebuggerDiscoveryWorker` |
 | 主界面布局 | `ui_parts/window/lifecycle.py::init_ui` |

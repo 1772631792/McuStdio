@@ -27,11 +27,11 @@ V2.5.7 重点提升采样读取性能与大表稳定性，内置 OpenOCD 换用�
 ## 构建状态
 
 - `runtime/OpenOCD/bin/openocd.exe` 已替换为带 scatter 补丁的构建，并新增 `libusb-1.0.dll`、`libftdi1.dll`；`runtime/OpenOCD.zip` 已按新运行库重新打包。
-- 发布前仍需执行 `python build.py` 与 `python build_portable.py` 重新生成 V2.5.7 的 `Mcu_Studio.exe`、便携目录和 `Mcu_Studio_Portable_v2.5.7.zip`（本次提交前尚未重新构建 EXE/便携版）。
-- 已验证：`tools/validate_project.py` 141 项通过、`mcp/tests` 42 项测试通过、`main.py --self-test` 通过；未连接真实调试器/目标板。
+- 已执行 `python build.py` 与 `python build_portable.py` 重新生成 V2.5.7 的 `Mcu_Studio.exe`、便携目录和 `Mcu_Studio_Portable_v2.5.7.zip`，单文件版与便携版打包自检均通过。
+- 已验证：`tools/validate_project.py` 全部通过、`mcp/tests` 42 项测试通过、`main.py --self-test` 通过；未连接真实调试器/目标板。
 
 ## SHA256
 
-- `Mcu_Studio.exe`: `待发布时由 release.py 回填`
-- `Mcu_Studio_Portable_v2.5.7.zip`: `待发布时由 release.py 回填`
-- `OpenOCD.zip`: `待发布时由 release.py 回填`
+- `Mcu_Studio.exe`: `de9be2b0de6d268a15921c71e5fb402ee003ae17a3bf3c88fdd53d3a1b8411b4`
+- `Mcu_Studio_Portable_v2.5.7.zip`: `62c67a16ed03f2c00e1812f6d132ee2c86fc3e8411f80af004a6ffae6ddc328e`
+- `OpenOCD.zip`: `3a97a6f6e763ea2302fc83dd7d36822d44fd1199537364f12ec4925b8be1d264`

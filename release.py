@@ -101,7 +101,7 @@ def sync_notes_hashes(version: str, assets: list[Path], *, write: bool) -> tuple
     text = notes.read_text(encoding="utf-8")
     for path in assets:
         digest = sha256_of(path)
-        pattern = re.compile(rf"(`{re.escape(path.name)}`:\s*`)[0-9A-Fa-f]*(`)")
+        pattern = re.compile(rf"(`{re.escape(path.name)}`\s*:\s*`)[^`\n]*(`)")
         if pattern.search(text):
             text = pattern.sub(rf"\g<1>{digest}\g<2>", text)
     if "## SHA256" not in text:

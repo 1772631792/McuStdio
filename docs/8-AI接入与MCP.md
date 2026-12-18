@@ -75,7 +75,7 @@ Claude Desktop / Cursor / CodeBuddy / Codex / 脚本 / curl
 ## MCP 客户端接入（推荐）
 
 1. 启动 Mcu Studio，登录页勾选“开启 AI 接入”并进入工作站（也可以先在登录页配置客户端，再进入工作站）。
-2. 点击登录页或工作站顶部的 **“MCP 客户端配置…”**（登录页同时提供“复制 MCP 配置”按钮）。
+2. 点击登录页的 **“MCP 客户端配置…”** 或工作站顶部的 **“AI 接入”** 按钮（登录页同时提供“复制 MCP 配置”按钮）。
 3. 在对话框中选择客户端执行 **写入/更新**、**移除** 或 **复制配置**；支持：
    - **CodeBuddy**：`~/.codebuddy/mcp.json`（`mcpServers`）
    - **Cursor**：`~/.cursor/mcp.json`（`mcpServers`）
@@ -246,7 +246,7 @@ Mcu_Studio.exe --mcp        # 打包版运行入口（由 main.py 处理）
 - **高频调用很稳但偶尔报并发错误？** 这是背压保护：HTTP 并发上限 32、后台重任务 4、MCP 工具调用默认 8；稍后重试或减少并行即可，普通单客户端不受影响。
 - **报 `BRIDGE_UNAVAILABLE` / `BRIDGE_UNREACHABLE`？** 先确认 Mcu Studio 已启动、登录页已勾选“开启 AI 接入”并进入工作站；如果刚重启过，直接重试即可。
 - **端口和 token 在哪里看？** 在 `%LOCALAPPDATA%\McuStudio\agent-bridges\<pid>.json`（兼容旧版 `%TEMP%\mcu_studio_bridge.json`）；`python mcp/cli.py instances` 可查看不含 token 的实例描述。
-- **操作会绕过界面直接改数据吗？** 不会。所有 HTTP 请求经 `_Dispatcher` 切回 GUI 线程，复用窗口现有方法，与手动操作遵循同一套写入队列、采样线程和数据库访问规则。
+- **操作会绕过界面直接改数据吗？** 不会。除 `/doc`（直接返回说明）外，同步操作经 `_Dispatcher` 切回 GUI 线程复用窗口现有方法，遵循同一套写入队列、采样线程和数据库访问规则；`/samples`、`/export/csv`、`/history/clear` 的计算阶段在 HTTP 工作线程用独立只读连接完成（见上文“长时间 / 高压运行限制”），不直接改动 GUI 状态。
 
 ## 实现说明（供维护者/AI 阅读）
 

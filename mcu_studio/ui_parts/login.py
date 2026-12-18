@@ -34,6 +34,7 @@ from .common import (
 from .theme import (
     application_theme_stylesheet,
 )
+from .titlebar import install_titlebar_theme_filter, set_titlebar_dark_mode
 from .widgets import (
     PathComboBox,
     QCheckBox,
@@ -388,6 +389,8 @@ class LoginConfigDialog(QDialog):
         self.config.theme_mode = theme_mode
         app = QApplication.instance()
         if app: app.setStyleSheet(application_theme_stylesheet(theme_mode))
+        install_titlebar_theme_filter(app)
+        set_titlebar_dark_mode(theme_mode == "DARK")
         self.db.save_config("theme_mode", theme_mode)
         if hasattr(self, 'lbl_hardware_status'): self.static_env_check()
 

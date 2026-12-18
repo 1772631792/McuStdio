@@ -44,6 +44,7 @@ from ..theme import (
     DARK_POPUP_MENU_STYLE,
     POPUP_MENU_STYLE,
 )
+from ..titlebar import set_titlebar_dark_mode
 from ..widgets import (
     DebugVariableTree,
     DetachableTabBar,
@@ -64,6 +65,13 @@ from ..waveform import (
 
 
 class _WindowLifecycleMixin:
+    def showEvent(self, event):
+        super().showEvent(event)
+        try:
+            set_titlebar_dark_mode(self.is_dark_theme)
+        except Exception:  # noqa: BLE001
+            pass
+
     def __init__(self, config, db):
         super().__init__()
         self.config = config

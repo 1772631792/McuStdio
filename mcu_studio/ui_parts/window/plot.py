@@ -967,7 +967,9 @@ class _WindowPlotMixin:
                 self.measurement_mode = False
                 self.btn_measure.setChecked(False)
                 self.btn_measure.setText("测量")
-                self.btn_measure.setToolTip("冻结波形后依次点击两个采样点，显示横轴与纵轴差值")
+                self.btn_measure.setToolTip(
+                    "进入两点测量模式（不自动暂停，可用空格先暂停）；依次点击两个采样点显示横轴与纵轴差值"
+                )
                 self.clear_measurements()
             for i in range(3):
                 if self.v_lines[i]: self.v_lines[i].setVisible(False)
@@ -989,25 +991,31 @@ class _WindowPlotMixin:
         return float(y_min) - padding, float(y_max) + padding
 
     def toggle_measurement_mode(self, enabled):
-        """Enter a frozen two-point delta measurement mode."""
+        """Enter/leave two-point delta measurement without changing pause state."""
         self.measurement_mode = bool(enabled)
         self.btn_measure.setChecked(self.measurement_mode)
         self.clear_measurements()
         if self.measurement_mode:
-            if not self.is_frozen:
-                self.toggle_freeze()
             for plot_idx in range(3):
                 self.v_lines[plot_idx].setVisible(False)
                 self.h_lines[plot_idx].setVisible(False)
                 self.hover_dots[plot_idx].setVisible(False)
                 self.hover_labels[plot_idx].setVisible(False)
             self.btn_measure.setText("测量中")
-            self.btn_measure.setToolTip("在曲线上依次点击两个采样点；第三次点击会开始下一次测量")
+            self.btn_measure.setToolTip(
+                "在曲线上依次点击两个采样点（建议先按空格暂停）；第三次点击开始下一次测量"
+            )
             self.lbl_measurement_result.setText("测量：请点击第一个采样点")
+            self.lbl_measurement_result.setToolTip(
+                "测量模式已开启：在波形上依次点击两个采样点；空格暂停/继续不会自动触发。"
+            )
         else:
             self.btn_measure.setText("测量")
-            self.btn_measure.setToolTip("冻结波形后依次点击两个采样点，显示横轴与纵轴差值")
+            self.btn_measure.setToolTip(
+                "进入两点测量模式（不自动暂停，可用空格先暂停）；依次点击两个采样点显示横轴与纵轴差值"
+            )
             self.lbl_measurement_result.setText("测量：未开启")
+            self.lbl_measurement_result.setToolTip("")
 
     def clear_measurements(self):
         self.measurement_points = [[], [], []]
@@ -1015,6 +1023,7 @@ class _WindowPlotMixin:
             line.setData([], [])
         for dots in getattr(self, "measurement_dots", []):
             dots.setData([], [])
+            dots.setVisible(False)
         if hasattr(self, "lbl_measurement_result"):
             self.lbl_measurement_result.setText(
                 "测量：请点击第一个采样点" if self.measurement_mode else "测量：未开启"
@@ -1141,12 +1150,14 @@ class _WindowPlotMixin:
         if not points:
             line.setData([], [])
             dots.setData([], [])
+            dots.setVisible(False)
             self._refresh_measurement_detail()
             return
         x_values = [point[0] for point in points]
         y_values = [point[1] for point in points]
         brushes = [pg.mkBrush(self._curve_color(point[3])) for point in points]
         dots.setData(x_values, y_values, brush=brushes)
+        dots.setVisible(True)
         if len(points) == 1:
             line.setData([], [])
             point = points[0]

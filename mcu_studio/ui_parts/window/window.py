@@ -26,6 +26,7 @@ from ..common import (
 from ..theme import (
     DARK_STYLE,
 )
+from ..titlebar import install_titlebar_theme_filter
 from ..login import (
     LoginConfigDialog,
 )
@@ -67,6 +68,7 @@ def run_application() -> int:
         app.setWindowIcon(QIcon(icon_path))
     pg.setConfigOption("foreground", "#e0e0e0")
     app.setStyleSheet(DARK_STYLE)
+    install_titlebar_theme_filter(app)
     db = LiveWatchDB()
     active = {"dialog": None, "window": None}
 

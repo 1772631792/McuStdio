@@ -10,8 +10,8 @@ git credential fill（只读取已保存凭据，不执行 git 操作）。
 用法：
     python release.py --dry-run     # 只检查令牌、产物和连通性
     python release.py               # 创建 / 复用 v{版本} Release 并上传
-    python release.py --version 2.5.6
-    python release.py --tag v2.5.6
+    python release.py --version 2.5.7
+    python release.py --tag v2.5.7
     python release.py --commit      # 先 git add/commit/push 当前改动
 """
 
@@ -95,7 +95,7 @@ def write_checksums(assets: list[Path]) -> Path:
 
 
 def sync_notes_hashes(version: str, assets: list[Path], *, write: bool) -> tuple[Path | None, str]:
-    notes = ROOT / "doc" / "releases" / f"RELEASE_NOTES_V{version}.md"
+    notes = ROOT / "docs" / "releases" / f"RELEASE_NOTES_V{version}.md"
     if not notes.is_file():
         return None, ""
     text = notes.read_text(encoding="utf-8")
@@ -374,7 +374,7 @@ def main() -> None:
     parser.add_argument("--version", help="版本号，默认读取 mcu_studio/__init__.py")
     parser.add_argument("--tag", help="Release tag，默认 v{版本}")
     parser.add_argument("--title", help="Release 标题，默认 MCU Live Watch Studio V{版本}")
-    parser.add_argument("--notes", help="Markdown 发布说明路径，默认 doc/releases/RELEASE_NOTES_V{版本}.md")
+    parser.add_argument("--notes", help="Markdown 发布说明路径，默认 docs/releases/RELEASE_NOTES_V{版本}.md")
     parser.add_argument("--repo", default=os.environ.get("MCUSTUDIO_REPO", DEFAULT_REPO))
     parser.add_argument("--proxy", default=os.environ.get("HTTPS_PROXY") or DEFAULT_PROXY)
     parser.add_argument("--no-proxy", action="store_true")

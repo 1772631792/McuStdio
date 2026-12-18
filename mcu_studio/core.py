@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import ipaddress
+import math
 import re
 import shutil
 import socket
@@ -12,10 +14,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import string
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict
+
+import numpy as np
 
 try:
     import winreg
@@ -38,6 +44,184 @@ MAX_ARRAY_ELEMENTS = 4096
 MAX_TYPE_DEPTH = 24
 TCL_TERMINATOR = b"\x1a"
 PORTABLE_MARKER = "portable-mode.flag"
+
+
+class FifoLock:
+    """Fair FIFO lock shared by OpenOCD sampling rounds, reads and writes.
+
+    A waiting write or single read gets the probe before the next sampling
+    round, while sampling rounds only try to acquire non-blockingly and yield
+    when another consumer is waiting.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._locked = False
+        self._waiters = deque()
+
+    def acquire(self, timeout=None, should_stop=None):
+        ticket = object()
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        with self._condition:
+            self._waiters.append(ticket)
+            try:
+                while self._locked or self._waiters[0] is not ticket:
+                    if should_stop is not None and should_stop():
+                        return False
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._condition.wait(min(remaining, 0.05) if should_stop is not None else remaining)
+                    elif should_stop is not None:
+                        self._condition.wait(0.05)
+                    else:
+                        self._condition.wait()
+                self._locked = True
+                self._waiters.popleft()
+                return True
+            finally:
+                if ticket in self._waiters:
+                    try:
+                        self._waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                    self._condition.notify_all()
+
+    def has_waiters(self):
+        with self._condition:
+            return bool(self._waiters)
+
+    def release(self):
+        with self._condition:
+            self._locked = False
+            self._condition.notify_all()
+
+
+class SampleBuffer:
+    """List-compatible sampling history backed by a growing NumPy array.
+
+    Waveform rendering can slice it as a NumPy view instead of converting a
+    large Python list every frame, while sampling/export code can still use
+    ``append``, ``len``, indexing and slicing exactly like a list.
+    """
+
+    __slots__ = ("_data", "_length")
+
+    def __init__(self, values=None, capacity=1024):
+        if values is None:
+            self._data = np.empty(max(0, int(capacity)), dtype=np.float64)
+            self._length = 0
+            return
+        array = np.array(values, dtype=np.float64, copy=True)
+        self._length = int(array.size)
+        if array.size >= int(capacity):
+            self._data = array
+        else:
+            buffer = np.empty(int(capacity), dtype=np.float64)
+            buffer[:array.size] = array
+            self._data = buffer
+
+    def __len__(self):
+        return self._length
+
+    def __bool__(self):
+        return self._length > 0
+
+    def append(self, value):
+        length = self._length
+        data = self._data
+        if length >= data.size:
+            grown = np.empty(max(data.size * 2, 1024), dtype=np.float64)
+            grown[:length] = data[:length]
+            data = self._data = grown
+        data[length] = float(value)
+        self._length = length + 1
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._length)
+            return SampleBuffer(self._data[start:stop:step])
+        position = int(index)
+        if position < 0:
+            position += self._length
+        if position < 0 or position >= self._length:
+            raise IndexError(index)
+        return float(self._data[position])
+
+    def __iter__(self):
+        return iter(self._data[:self._length].tolist())
+
+    def __array__(self, dtype=None, copy=None):
+        view = self._data[:self._length]
+        if dtype is not None and view.dtype != np.dtype(dtype):
+            view = view.astype(dtype)
+        if copy:
+            view = view.copy()
+        return view
+
+    def view_slice(self, start=0, stop=None):
+        begin = max(0, int(start))
+        end = self._length if stop is None else min(max(0, int(stop)), self._length)
+        if begin >= end:
+            return self._data[:0]
+        return self._data[begin:end]
+
+    def searchsorted(self, value):
+        if self._length <= 0:
+            return 0
+        return int(np.searchsorted(self._data[:self._length], value, side="left"))
+
+
+def sample_envelope(x_values, y_values, max_points=4096):
+    """Peak-preserving first/min/max/last envelope on an absolute time grid.
+
+    Shared by the layered-history worker so disk history is reduced off the
+    GUI thread; returns ``(x_array, y_array)`` or ``None`` when empty.
+    """
+    xs = np.asarray(x_values, dtype=np.float64)
+    ys = np.asarray(y_values, dtype=np.float64)
+    count = min(xs.size, ys.size)
+    if count == 0:
+        return None
+    xs, ys = xs[:count], ys[:count]
+    finite = np.isfinite(xs) & np.isfinite(ys)
+    if not finite.all():
+        xs, ys = xs[finite], ys[finite]
+        count = xs.size
+        if count == 0:
+            return None
+    column_count = max(1, int(max_points) // 4)
+    span = float(xs[-1] - xs[0])
+    raw_bin = span / column_count if span > 0 else 1.0
+    bin_width = 2.0 ** math.ceil(math.log2(raw_bin)) if raw_bin > 0 else 1.0
+    while True:
+        bin_index = np.floor(xs / bin_width).astype(np.int64)
+        starts = np.flatnonzero(
+            np.concatenate(([True], bin_index[1:] != bin_index[:-1]))
+        )
+        if starts.size <= column_count:
+            break
+        bin_width *= 2.0
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:] - 1
+    ends[-1] = count - 1
+    lengths = ends - starts + 1
+    minimum = np.minimum.reduceat(ys, starts)
+    maximum = np.maximum.reduceat(ys, starts)
+    positions = np.arange(count, dtype=np.int64)
+    min_index = np.minimum.reduceat(
+        np.where(ys == np.repeat(minimum, lengths), positions, count), starts
+    )
+    max_index = np.minimum.reduceat(
+        np.where(ys == np.repeat(maximum, lengths), positions, count), starts
+    )
+    candidates = np.vstack((starts, min_index, max_index, ends)).T
+    candidates.sort(axis=1)
+    keep = np.ones(candidates.shape, dtype=bool)
+    keep[:, 1:] = candidates[:, 1:] != candidates[:, :-1]
+    indices = candidates[keep]
+    return xs[indices], ys[indices]
 
 
 def application_data_dir():
@@ -351,6 +535,165 @@ def validate_openocd_config(config):
     }
 
 
+def normalize_probe_serial(value, family="openocd"):
+    """Validate a probe serial/selection string for the selected backend."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if str(family).lower() == "jlink":
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError("J-Link 序列号必须是十进制整数")
+        serial = int(text)
+        if not 1 <= serial <= 0xFFFFFFFF:
+            raise ValueError("J-Link 序列号超出范围（1..4294967295）")
+        return str(serial)
+    if len(text) > 128 or not re.fullmatch(r"[A-Za-z0-9 _.:-]+", text):
+        raise ValueError("探针序列号只能包含 1..128 个字母、数字、空格或 _.:-")
+    return text
+
+
+def jlink_connection_options(config):
+    """Return ``(serial_no, speed_khz)`` for native J-Link connections."""
+    raw_serial = str(getattr(config, "probe_serial", "") or "").strip()
+    serial_no = None
+    if raw_serial:
+        try:
+            serial_no = int(normalize_probe_serial(raw_serial, "jlink"))
+        except (TypeError, ValueError):
+            serial_no = None
+    try:
+        speed = int(getattr(config, "adapter_speed_khz", 0) or 0)
+    except (TypeError, ValueError):
+        speed = 0
+    if speed <= 0:
+        speed = 4000
+    return serial_no, speed
+
+
+def file_sha256(path, chunk_size=1024 * 1024):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def elf_firmware_fingerprint(path):
+    """Identify an ELF/AXF file by path, size, mtime and content hash."""
+    if not path:
+        return None
+    absolute = os.path.abspath(path)
+    try:
+        stat = os.stat(absolute)
+        digest = file_sha256(absolute)
+    except (OSError, TypeError, ValueError):
+        return None
+    return {
+        "path": absolute,
+        "size": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+        "sha256": digest,
+    }
+
+
+def elf_flash_segments(path, max_bytes=64 * 1024 * 1024):
+    """Return ``(address, bytes)`` pairs for ELF loadable file content."""
+    if ELFFile is None:
+        raise RuntimeError("缺少 pyelftools，无法校验 ELF 内容")
+    segments = []
+    total = 0
+    with open(path, "rb") as stream:
+        elf = ELFFile(stream)
+        for segment in elf.iter_segments():
+            if segment.header.p_type != "PT_LOAD":
+                continue
+            data = segment.data()
+            if not data:
+                continue
+            address = int(segment.header.p_paddr) or int(segment.header.p_vaddr)
+            total += len(data)
+            if total > max_bytes:
+                raise ValueError("ELF 可加载内容过大，跳过擦除前校验")
+            segments.append((address, bytes(data)))
+    return segments
+
+
+def parse_target_voltage(text):
+    """Extract a target reference voltage (volts) from probe log text."""
+    match = re.search(
+        r"(?:target\s+voltage|vtarget|vtref)\s*[:=]?\s*=?\s*(\d+(?:\.\d+)?)\s*(v|mv)?",
+        str(text or ""),
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if (match.group(2) or "").lower() == "mv" or value > 100.0:
+        value /= 1000.0
+    return value if math.isfinite(value) else None
+
+
+CORTEX_M_PARTS = {
+    0xC20: "Cortex-M0",
+    0xC60: "Cortex-M0+",
+    0xC21: "Cortex-M1",
+    0xC23: "Cortex-M3",
+    0xC24: "Cortex-M4",
+    0xC27: "Cortex-M7",
+    0xD20: "Cortex-M23",
+    0xD21: "Cortex-M33",
+    0xD22: "Cortex-M55",
+    0xD23: "Cortex-M85",
+    0xD24: "Cortex-M52",
+    0xD31: "Cortex-M35P",
+}
+CPUID_IMPLEMENTERS = {
+    0x41: "ARM",
+    0x44: "DEC",
+    0x4A: "Fujitsu",
+    0x51: "Qualcomm",
+    0x56: "Marvell",
+    0x69: "Intel",
+    0xC0: "NXP",
+    0x20: "ST",
+}
+
+
+def decode_cpuid(word):
+    """Decode the Cortex-M CPUID register (SCB->CPUID, 0xE000ED00)."""
+    try:
+        value = int(word) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return None
+    implementer = (value >> 24) & 0xFF
+    variant = (value >> 20) & 0xF
+    partno = (value >> 4) & 0xFFF
+    revision = value & 0xF
+    return {
+        "raw": f"0x{value:08X}",
+        "core": CORTEX_M_PARTS.get(partno, ""),
+        "partno": f"0x{partno:X}",
+        "implementer": CPUID_IMPLEMENTERS.get(implementer, f"0x{implementer:02X}"),
+        "revision": f"r{variant}p{revision}",
+    }
+
+
+def format_probe_chip(cpuid):
+    if not cpuid:
+        return ""
+    core = cpuid.get("core") or f"part {cpuid.get('partno', '')}".strip()
+    implementer = cpuid.get("implementer", "")
+    revision = cpuid.get("revision", "")
+    parts = [part for part in (implementer, core, revision) if part]
+    return " ".join(parts)
+
+
 def connect_openocd_tcl(config, timeout=0.5):
     """Connect to the configured TCL service and verify that it is OpenOCD."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -573,6 +916,101 @@ def decode_openocd_memory_response(response, channels, block_start=None, word_co
     return packet
 
 
+def build_openocd_bulk_read_command(requests):
+    """Merge one low-speed refresh round into a single TCL command.
+
+    ``requests`` holds ``(key, address, size)`` tuples.  Naturally aligned
+    scalars use OpenOCD's width-specific mdw/mdh commands; everything else
+    keeps the original byte-wise mdb output.
+    """
+    commands = []
+    plan = []
+    for key, address, size in requests:
+        address = int(address)
+        size = int(size)
+        if size <= 0:
+            raise ValueError("invalid memory read size")
+        if size == 4 and address % 4 == 0:
+            commands.append(f"mdw {hex(address)}")
+            plan.append((key, "mdw", size, 1))
+        elif size == 2 and address % 2 == 0:
+            commands.append(f"mdh {hex(address)}")
+            plan.append((key, "mdh", size, 1))
+        elif size == 8 and address % 4 == 0:
+            commands.append(f"mdw {hex(address)}")
+            commands.append(f"mdw {hex(address + 4)}")
+            plan.append((key, "mdw2", size, 2))
+        elif size == 1:
+            commands.append(f"mdb {hex(address)}")
+            plan.append((key, "mdb", size, 1))
+        else:
+            commands.append(f"mdb {hex(address)} {size}")
+            plan.append((key, "mdb", size, size))
+    if not commands:
+        return b"\x1a", plan
+    return (" ; ".join(commands) + "\x1a").encode("utf-8"), plan
+
+
+def decode_openocd_bulk_read_response(response, plan):
+    """Decode merged low-speed mdw/mdh/mdb output back into raw bytes."""
+    if "ERROR" in response.upper():
+        raise RuntimeError("OpenOCD memory read failed")
+    tokens = []
+    for line in response.splitlines():
+        if ":" not in line:
+            continue
+        for token in line.split(":", 1)[1].split():
+            try:
+                tokens.append(int(token, 16))
+            except ValueError as exc:
+                raise RuntimeError("OpenOCD memory read returned invalid data") from exc
+    results = {}
+    cursor = 0
+    for key, kind, size, count in plan:
+        if cursor + count > len(tokens):
+            raise RuntimeError("OpenOCD byte read returned too few bytes")
+        chunk = tokens[cursor:cursor + count]
+        cursor += count
+        if kind == "mdw":
+            data = (int(chunk[0]) & 0xFFFFFFFF).to_bytes(4, "little")
+        elif kind == "mdh":
+            data = (int(chunk[0]) & 0xFFFF).to_bytes(2, "little")
+        elif kind == "mdw2":
+            data = (
+                (int(chunk[0]) & 0xFFFFFFFF).to_bytes(4, "little")
+                + (int(chunk[1]) & 0xFFFFFFFF).to_bytes(4, "little")
+            )
+        else:
+            data = bytes(int(token) & 0xFF for token in chunk)
+        results[key] = data[:int(size)]
+    return results
+
+
+def build_openocd_write_command(address, data):
+    """Build one width-aware OpenOCD write command string (single TCL RTT)."""
+    address = int(address)
+    data = bytes(data)
+    size = len(data)
+    if size == 4 and address % 4 == 0:
+        value = int.from_bytes(data, "little")
+        return f"mww {hex(address)} 0x{value:08x}\x1a".encode("utf-8")
+    if size == 2 and address % 2 == 0:
+        value = int.from_bytes(data, "little")
+        return f"mwh {hex(address)} 0x{value:04x}\x1a".encode("utf-8")
+    if size == 8 and address % 4 == 0:
+        low = int.from_bytes(data[:4], "little")
+        high = int.from_bytes(data[4:], "little")
+        return (
+            f"mww {hex(address)} 0x{low:08x} ; "
+            f"mww {hex(address + 4)} 0x{high:08x}\x1a"
+        ).encode("utf-8")
+    commands = [
+        f"mwb {hex(address + offset)} {value}"
+        for offset, value in enumerate(data)
+    ]
+    return (" ; ".join(commands) + "\x1a").encode("utf-8")
+
+
 def type_label(type_info: Dict[str, Any]) -> str:
     return str(type_info.get("name") or type_info.get("kind", "<unknown>"))
 
@@ -592,6 +1030,9 @@ class ElfDatabase:
         self.types = {}
         self._type_cache = {}
         self._expr_parser = None
+        self.allocated_ranges = []
+        self.readable_ranges = []
+        self.writable_ranges = []
 
     @staticmethod
     def _text(value, default=""):
@@ -667,11 +1108,17 @@ class ElfDatabase:
         symbols, types = {}, {}
         with open(path, "rb") as stream:
             elf = ELFFile(stream)
-            allocated_ranges = [
-                (int(section.header.sh_addr), int(section.header.sh_addr) + int(section.header.sh_size))
-                for section in elf.iter_sections()
-                if int(section.header.sh_flags) & 0x2 and int(section.header.sh_size) > 0
-            ]
+            allocated_ranges = []
+            writable_ranges = []
+            for section in elf.iter_sections():
+                flags = int(section.header.sh_flags)
+                size = int(section.header.sh_size)
+                if flags & 0x2 and size > 0:
+                    start = int(section.header.sh_addr)
+                    end = start + size
+                    allocated_ranges.append((start, end))
+                    if flags & 0x1:
+                        writable_ranges.append((start, end))
 
             def address_is_allocated(address):
                 return any(start <= int(address) < end for start, end in allocated_ranges)
@@ -743,6 +1190,9 @@ class ElfDatabase:
                         types[storage_name] = variable_type
         if not symbols: raise RuntimeError("ELF 中没有可用的全局数据符号")
         self.path, self.symbols, self.types = os.path.abspath(path), symbols, types
+        self.allocated_ranges = sorted(allocated_ranges)
+        self.readable_ranges = list(self.allocated_ranges)
+        self.writable_ranges = sorted(writable_ranges)
 
     def resolve(self, expression):
         match = re.match(r"^([A-Za-z_]\w*)", expression.strip())
@@ -796,6 +1246,8 @@ class ProjectConfig:
         self.jlink_dll_dir = ""        
         self.jlink_device = "Cortex-M0+" 
         self.jlink_connect_device = "Cortex-M0+"
+        self.adapter_speed_khz = 0
+        self.probe_serial = ""
         self.openocd_host = "127.0.0.1"
         self.tcl_port = 6666
         self.show_log_window = False  
@@ -814,14 +1266,24 @@ class ProjectConfig:
         args = []
         for search_dir in search_dirs:
             args.extend(("-s", search_dir))
-        args.extend([
+        args.extend((
             "-c", f"bindto {details['host']}",
             "-c", f"tcl port {details['port']}",
             "-c", "gdb port disabled",
             "-c", "telnet port disabled",
             "-f", details["interface"],
-            "-f", details["target"],
-        ])
+        ))
+        serial = normalize_probe_serial(getattr(self, "probe_serial", ""), "openocd")
+        if serial:
+            serial_arg = f'"{serial}"' if " " in serial else serial
+            args.extend(("-c", f"adapter serial {serial_arg}"))
+        args.extend(("-f", details["target"]))
+        try:
+            speed = int(getattr(self, "adapter_speed_khz", 0) or 0)
+        except (TypeError, ValueError):
+            speed = 0
+        if speed > 0:
+            args.extend(("-c", f"adapter speed {speed}"))
         return args
 
 class LiveWatchDB:
@@ -907,7 +1369,6 @@ class LiveWatchDB:
                 "SELECT id, 1, session_id, time_ms, variable, value FROM {legacy}",
             ),
         }
-        self.cursor.execute("DROP INDEX IF EXISTS idx_sample_history_lookup")
         for table, (legacy_columns, create_sql, migrate_sql) in table_specs.items():
             columns = self._table_columns(table)
             if columns and "profile_id" not in columns:
@@ -921,10 +1382,19 @@ class LiveWatchDB:
             elif not columns:
                 self.cursor.execute(create_sql)
 
-        self.cursor.execute(
-            'CREATE INDEX IF NOT EXISTS idx_sample_history_lookup '
-            'ON sample_history(profile_id, session_id, variable, time_ms)'
-        )
+        expected_index_columns = ["profile_id", "session_id", "variable", "time_ms"]
+        existing_index_columns = [
+            row[2]
+            for row in self.cursor.execute(
+                "PRAGMA index_info('idx_sample_history_lookup')"
+            ).fetchall()
+        ]
+        if existing_index_columns != expected_index_columns:
+            self.cursor.execute("DROP INDEX IF EXISTS idx_sample_history_lookup")
+            self.cursor.execute(
+                'CREATE INDEX idx_sample_history_lookup '
+                'ON sample_history(profile_id, session_id, variable, time_ms)'
+            )
         row = self.cursor.execute(
             "SELECT value FROM app_meta WHERE key='active_profile_id'"
         ).fetchone()

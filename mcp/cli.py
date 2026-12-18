@@ -1,12 +1,18 @@
 """CLI client for the MCU Live Watch Studio AI bridge (loopback HTTP).
 
 Usage examples:
-  python tools/mcu_agent.py status
-  python tools/mcu_agent.py values --names g_cnt_val,g_cnt
-  python tools/mcu_agent.py write g_cnt_val 1.25
-  python tools/mcu_agent.py samples --names g_cnt_val --since-ms 1000
-  python tools/mcu_agent.py export-csv --all --path D:/data/run.csv
-  python tools/mcu_agent.py request POST /reset {}
+  python mcp/cli.py status
+  python mcp/cli.py values --names g_cnt_val,g_cnt
+  python mcp/cli.py write g_cnt_val 1.25
+  python mcp/cli.py samples --names g_cnt_val --since-ms 1000
+  python mcp/cli.py export-csv --all --path D:/data/run.csv
+  python mcp/cli.py request POST /reset {}
+  python mcp/cli.py instances
+  python mcp/cli.py config list
+  python mcp/cli.py config copy [client]
+  python mcp/cli.py config install <client>
+  python mcp/cli.py config remove <client>
+  python mcp/cli.py config check
 """
 
 from __future__ import annotations
@@ -14,57 +20,22 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 
-
-def discovery_file() -> str:
-    return os.environ.get("MCU_BRIDGE_DISCOVERY") or os.path.join(
-        tempfile.gettempdir(), "mcu_studio_bridge.json"
-    )
-
-
-def load_discovery() -> dict:
-    path = discovery_file()
-    if not os.path.isfile(path):
-        raise SystemExit(
-            f"AI bridge discovery file not found: {path}\n"
-            "Tick '开启 AI 接入' on the login page and enter the workspace first."
-        )
-    with open(path, encoding="utf-8") as handle:
-        return json.load(handle)
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mcp import bridge_client, configs
+else:
+    from . import bridge_client, configs
 
 
 def call(method: str, path: str, params=None, timeout: float = 120.0) -> dict:
-    info = load_discovery()
-    url = info["url"].rstrip("/") + path
-    headers = {"X-MCU-Token": info["token"]}
-    data = None
-    if params is not None:
-        if method == "GET":
-            query = urllib.parse.urlencode(
-                {key: value for key, value in params.items() if value is not None}
-            )
-            if query:
-                url += ("&" if "?" in url else "?") + query
-        else:
-            data = json.dumps(params, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        try:
-            payload = json.loads(exc.read().decode("utf-8"))
-        except Exception:
-            payload = {"ok": False, "error": f"HTTP {exc.code}"}
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"cannot reach the AI bridge: {exc.reason}")
+        payload = bridge_client.call_bridge(method, path, params, timeout=timeout)
+    except bridge_client.BridgeError as exc:
+        raise SystemExit(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
     if not payload.get("ok"):
-        raise SystemExit(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        raise SystemExit(1)
     return payload.get("data")
 
 
@@ -72,7 +43,7 @@ def _take_option(args: list[str], name: str, default=None):
     if name in args:
         index = args.index(name)
         value = args[index + 1] if index + 1 < len(args) else None
-        del args[index:index + 2]
+        del args[index : index + 2]
         return value
     return default
 
@@ -86,9 +57,11 @@ def _take_flag(args: list[str], name: str) -> bool:
 
 USAGE = """MCU Live Watch Studio AI bridge client
 
+  [--instance PID]              select an instance when several windows are open
+
   status | doc | variables
   values [--names a,b]
-  samples [--names a,b] [--since-ms X] [--until-ms Y]
+  samples [--names a,b] [--since-ms X] [--until-ms Y] [--limit N]
   watch <name> [--tab 0]
   bind <name> <1|2|3> | unbind <name> [--channel 1]
   write <name> <value>
@@ -99,23 +72,73 @@ USAGE = """MCU Live Watch Studio AI bridge client
   connect | disconnect
   flash [elf_path]
   reset
-  export-csv [--all] [--names a,b] [--path FILE]
+  export-csv [--all] [--names a,b] [--since-ms X] [--until-ms Y] [--path FILE]
   clear-history
   close
   request <GET|POST> <path> [json]
+  instances
+  config list | copy [client] | install <client> | remove <client> | check
 """
+
+
+def _config_command(args: list[str]) -> int:
+    if not args:
+        raise SystemExit("config 需要子命令：list | copy | install | remove | check")
+    action, rest = args[0], args[1:]
+    try:
+        if action == "list":
+            entries = configs.client_statuses()
+            print(json.dumps(entries, ensure_ascii=False, indent=2))
+            return 0
+        if action == "copy":
+            if rest:
+                print(configs.config_snippet(rest[0]), end="")
+            else:
+                print(configs.generic_snippet(), end="")
+            return 0
+        if action in ("install", "remove"):
+            if not rest:
+                raise SystemExit(f"config {action} 需要客户端 ID")
+            client_id = rest[0]
+            if action == "install":
+                outcome = configs.install_client(client_id)
+            else:
+                outcome = configs.remove_client(client_id)
+            summary = {key: value for key, value in outcome.items() if key != "preview"}
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if action == "check":
+            result = configs.test_connection()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        raise SystemExit(f"unknown config subcommand: {action}")
+    except configs.ConfigError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
 
 
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    selector = _take_option(args, "--instance")
+    if selector is not None:
+        os.environ[bridge_client.INSTANCE_ENV] = str(selector)
     if not args or args[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0
     command, rest = args[0], args[1:]
-    result = None
 
-    if command in ("status", "doc", "variables", "clear-history", "close",
-                   "sampling-start", "sampling-stop", "connect", "disconnect", "reset"):
+    if command == "config":
+        return _config_command(rest)
+    if command == "instances":
+        entries = [bridge_client.describe_instance(entry) for entry in bridge_client.list_instances()]
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return 0
+
+    result = None
+    if command in (
+        "status", "doc", "variables", "clear-history", "close",
+        "sampling-start", "sampling-stop", "connect", "disconnect", "reset",
+    ):
         mapping = {
             "status": ("GET", "/status"),
             "doc": ("GET", "/doc"),
@@ -137,6 +160,7 @@ def main(argv=None) -> int:
         names = _take_option(rest, "--names")
         since = _take_option(rest, "--since-ms")
         until = _take_option(rest, "--until-ms")
+        limit = _take_option(rest, "--limit")
         params = {}
         if names:
             params["names"] = names
@@ -144,6 +168,8 @@ def main(argv=None) -> int:
             params["since_ms"] = since
         if until is not None:
             params["until_ms"] = until
+        if limit is not None:
+            params["limit"] = int(limit)
         result = call("GET", "/samples", params or None)
     elif command == "watch":
         tab = _take_option(rest, "--tab", "0")
@@ -171,9 +197,11 @@ def main(argv=None) -> int:
         kind = _take_option(rest, "--type", "uint")
         if len(rest) < 2:
             raise SystemExit("write-address <address> <value>")
-        result = call("POST", "/write", {
-            "address": rest[0], "value": rest[1], "size": int(size), "type": kind,
-        })
+        result = call(
+            "POST",
+            "/write",
+            {"address": rest[0], "value": rest[1], "size": int(size), "type": kind},
+        )
     elif command == "memory-read":
         if len(rest) < 2:
             raise SystemExit("memory-read <address> <size>")
@@ -194,10 +222,16 @@ def main(argv=None) -> int:
     elif command == "export-csv":
         all_flag = _take_flag(rest, "--all")
         names = _take_option(rest, "--names")
+        since = _take_option(rest, "--since-ms")
+        until = _take_option(rest, "--until-ms")
         path = _take_option(rest, "--path")
         payload = {"all": all_flag}
         if names:
             payload["names"] = names
+        if since is not None:
+            payload["since_ms"] = since
+        if until is not None:
+            payload["until_ms"] = until
         if path:
             payload["path"] = path
         result = call("POST", "/export/csv", payload)

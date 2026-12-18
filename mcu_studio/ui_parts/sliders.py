@@ -339,6 +339,10 @@ class InlineVariableSlider(QWidget):
             return
         if self.user_editing or self.slider.isSliderDown() or self.pending_timer.isActive() or self.write_pending:
             return
+        if value == self.value and self.minimum <= value <= self.maximum:
+            if self.status_label.text() != "跟随目标值":
+                self._show_status("跟随目标值")
+            return
         self.value = value
         if self.auto_range and (value < self.minimum or value > self.maximum):
             self.minimum, self.maximum, self.step = automatic_slider_profile(

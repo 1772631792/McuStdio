@@ -48,6 +48,7 @@ class MCUStudioWindow(
     INLINE_SLIDER_STATE_KEY = "inline_slider_state_v1"
     FFT_STATE_KEY = "fft_plot_state_v1"
     SLIDER_CONTROL_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+    POINTER_CHILD_ROLE = int(Qt.ItemDataRole.UserRole) + 2
     variable_write_result = pyqtSignal(str, int, bool, str, object)
     session_closed = pyqtSignal(str)
     # A backend thread wedged inside a vendor DLL call never finishes; retrying

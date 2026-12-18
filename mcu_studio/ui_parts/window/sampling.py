@@ -4,45 +4,80 @@ from ..common import (
     HighSpeedSamplingWorker,
     LowSpeedReadWorker,
     QMutexLocker,
+    QPoint,
     QTimer,
     QTreeWidgetItem,
     Qt,
+    SampleBuffer,
     infer_scalar_from_type_name,
     math,
     re,
     scalar_size,
     struct,
+    time,
 )
 from ..sliders import (
     rotating_batch,
 )
 
 
+# Recent full-rate samples keep a bounded memory budget (time + value are
+# float64 each).  Older data stays available at the 200 Hz SQLite history.
+SAMPLE_MEMORY_BUDGET_BYTES = 32 * 1024 * 1024
+
+
 class _WindowSamplingMixin:
     def handle_high_speed_data(self, batch_data):
         history_rows = []
         locker = QMutexLocker(self.buffer_mutex)
+        buffers = self.ch_buffers
+        time_stamps = self.ch_time_stamps
+        ch_paths = self.ch_paths
+        latest_values = self.latest_values
+        history_last_saved_ms = self.history_last_saved_ms
+        session_id = self.history_session_id
+        start_time = self.start_time
+        last_values = {}
         for timestamp, data_packet in batch_data:
-            current_rel_time = (timestamp - self.start_time) * 1000.0
+            current_rel_time = (timestamp - start_time) * 1000.0
             for ch_idx, val in data_packet.items():
-                if not 0 <= int(ch_idx) < len(self.ch_buffers):
+                index = int(ch_idx)
+                if not 0 <= index < len(buffers):
                     continue
-                if int(ch_idx) < len(self.ch_paths):
-                    path = self.ch_paths[int(ch_idx)]
-                    self.latest_values[path] = val
-                    last_saved = self.history_last_saved_ms.get(path, -math.inf)
+                if index < len(ch_paths):
+                    path = ch_paths[index]
+                    last_values[index] = (path, val)
+                    last_saved = history_last_saved_ms.get(path, -math.inf)
                     if current_rel_time - last_saved >= 5.0:
-                        history_rows.append((self.history_session_id, current_rel_time, path, float(val)))
-                        self.history_last_saved_ms[path] = current_rel_time
-                self.ch_buffers[ch_idx].append(val)
-                self.ch_time_stamps[ch_idx].append(current_rel_time)
-        for i in range(len(self.ch_buffers)):
-            if len(self.ch_buffers[i]) > 40000:
-                self.ch_buffers[i] = self.ch_buffers[i][-25000:]
-                self.ch_time_stamps[i] = self.ch_time_stamps[i][-25000:]
+                        history_rows.append((session_id, current_rel_time, path, float(val)))
+                        history_last_saved_ms[path] = current_rel_time
+                buffers[index].append(val)
+                time_stamps[index].append(current_rel_time)
+        for index, (path, val) in last_values.items():
+            latest_values[path] = val
+        channel_count = max(1, len(buffers))
+        if channel_count != getattr(self, "_sample_budget_channels", -1):
+            self._sample_budget_channels = channel_count
+            self._sample_capacity = max(
+                40000, SAMPLE_MEMORY_BUDGET_BYTES // (channel_count * 16)
+            )
+        capacity = self._sample_capacity
+        for i in range(len(buffers)):
+            if len(buffers[i]) > capacity:
+                keep = max(40000, capacity * 4 // 5)
+                buffers[i] = buffers[i][-keep:]
+                time_stamps[i] = time_stamps[i][-keep:]
         del locker
         if history_rows and not getattr(self, "_history_clear_in_progress", False):
             self.history_writer.submit(history_rows)
+
+    def _handle_sampling_batch(self, worker, batch):
+        if worker is not self.worker:
+            return
+        try:
+            self.handle_high_speed_data(batch)
+        finally:
+            worker.ack_batch()
 
     def _history_write_failed(self, error):
         self.lbl_status_text.setToolTip(f"采样历史写入失败：{error}")
@@ -69,7 +104,8 @@ class _WindowSamplingMixin:
             for index, path in enumerate(self.ch_paths)
             if self.ch_addrs[index]
         }
-        if active_channels:
+        table_requests = list(getattr(self, "_sampling_table_requests", []) or [])
+        if active_channels or table_requests:
             worker = HighSpeedSamplingWorker(
                 self.config,
                 active_channels,
@@ -77,19 +113,113 @@ class _WindowSamplingMixin:
                 self.jlink_native_instance,
                 self.elf_db,
                 self.jlink_lock,
+                getattr(self, "openocd_arbiter", None),
             )
             self.worker = worker
+            self._sampling_rate_hz = None
+            self._sampling_pacing = None
             worker.data_received.connect(
-                lambda batch, source=worker: self.handle_high_speed_data(batch)
+                lambda batch, source=worker: self._handle_sampling_batch(source, batch)
+            )
+            worker.table_signal.connect(
+                lambda results, attempted, source=worker:
+                self._handle_sampling_table(results, attempted)
+                if source is self.worker else None
+            )
+            worker.warning_signal.connect(
+                lambda message, source=worker: self._sampling_warning(message)
+                if source is self.worker else None
+            )
+            worker.rate_signal.connect(
+                lambda hz, source=worker: self._update_sampling_rate(hz)
+                if source is self.worker else None
+            )
+            worker.pacing_signal.connect(
+                lambda target_hz, effective_hz, source=worker:
+                self._update_sampling_pacing(target_hz, effective_hz)
                 if source is self.worker else None
             )
             worker.link_lost.connect(self._sampling_link_lost)
+            if table_requests:
+                worker.set_table_requests(table_requests, 0.05)
             worker.start()
+
+    def _update_sampling_rate(self, hz):
+        try:
+            rate = float(hz)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(rate) or rate <= 0:
+            return
+        self._sampling_rate_hz = rate
+        self._refresh_sampling_rate_tooltip()
+
+    def _update_sampling_pacing(self, target_hz, effective_hz):
+        try:
+            self._sampling_pacing = (float(target_hz), float(effective_hz))
+        except (TypeError, ValueError):
+            self._sampling_pacing = None
+        self._refresh_sampling_rate_tooltip()
+
+    def _refresh_sampling_rate_tooltip(self):
+        rate = getattr(self, "_sampling_rate_hz", None)
+        if rate is None:
+            return
+        text = f"实际采样频率约 {rate:.1f} Hz"
+        pacing = getattr(self, "_sampling_pacing", None)
+        if pacing:
+            target_hz, effective_hz = pacing
+            if (math.isfinite(target_hz) and math.isfinite(effective_hz)
+                    and target_hz > 0.0 and effective_hz > 0.0
+                    and effective_hz < target_hz * 0.95):
+                text += (
+                    f" · 目标 {target_hz:g} Hz，探针吞吐不足，"
+                    f"已自动降速到约 {effective_hz:.1f} Hz"
+                )
+        for name in ("wave_hz_combo", "custom_hz_edit"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setToolTip(text)
+
+    def _sampling_warning(self, message):
+        if not hasattr(self, "lbl_status_text"):
+            return
+        if not message:
+            self.lbl_status_text.setToolTip("")
+            return
+        if getattr(self, "backend_suspended", False):
+            return
+        self.lbl_status_text.setText("采样读取异常，自动重试中…")
+        self.lbl_status_text.setToolTip(str(message))
+
+    def _handle_sampling_table(self, results, attempted=None):
+        self._apply_table_results(results, "", attempted=attempted)
+
+    def _schedule_table_retry(self, delay_ms=10):
+        if getattr(self, "_table_retry_scheduled", False):
+            return
+        self._table_retry_scheduled = True
+
+        def retry():
+            self._table_retry_scheduled = False
+            try:
+                self.low_speed_tree_refresh()
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(max(0, int(delay_ms)), retry)
 
     def stop_sampling_thread(self, wait_ms=250):
         low_speed_stopped = self._stop_low_speed_worker(wait_ms)
         worker = getattr(self, 'worker', None)
         self.worker = None
+        for name in ("wave_hz_combo", "custom_hz_edit"):
+            widget = getattr(self, name, None)
+            if widget is not None and worker is not None:
+                widget.setToolTip("")
+        if worker is not None:
+            self._sampling_rate_hz = None
+            self._sampling_pacing = None
         if not worker:
             return low_speed_stopped
         stopped = worker.stop(wait_ms)
@@ -105,17 +235,27 @@ class _WindowSamplingMixin:
     def _stop_low_speed_worker(self, wait_ms=250):
         worker = self.low_speed_worker
         self.low_speed_worker = None
-        self.low_speed_pending = {}
-        if not worker:
-            return True
-        try:
-            worker.finished_signal.disconnect(self._finish_low_speed_read)
-        except (TypeError, RuntimeError):
-            pass
-        stopped = worker.stop(wait_ms)
-        if not stopped:
-            self.retired_workers.append(worker)
-            worker.finished.connect(lambda w=worker: self._forget_retired_worker(w))
+        if worker is not None:
+            self.low_speed_pending = {}
+        stopped = True
+        if worker:
+            try:
+                worker.finished_signal.disconnect(self._finish_low_speed_read)
+            except (TypeError, RuntimeError):
+                pass
+            stopped = worker.stop(wait_ms)
+            if not stopped:
+                self.retired_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._forget_retired_worker(w))
+        cache = getattr(self, "low_speed_socket_cache", None)
+        if isinstance(cache, dict):
+            sock = cache.get("socket")
+            cache["socket"] = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
         return stopped
 
     def _forget_retired_worker(self, worker):
@@ -137,22 +277,26 @@ class _WindowSamplingMixin:
         )
         db_vars_by_tab = {slot: self.db.get_var_map(slot) for slot in active_tabs}
         labels = [self.lbl_ch1, self.lbl_ch2, self.lbl_ch3]
-        with QMutexLocker(self.buffer_mutex):
-            channel_values = [values[-1] if values else None for values in self.ch_buffers]
+        # Table/label consumer reads the per-batch latest-value cache instead
+        # of touching the waveform sample buffers or taking buffer_mutex.
+        latest_values = self.latest_values
         connected = self.config.backend_mode == "JLINK" or self.openocd_link_alive
         for plot_idx, paths in enumerate(self.plot_active_paths):
             if not paths:
-                labels[plot_idx].setText(f"CH{plot_idx + 1}  空闲")
+                text = f"CH{plot_idx + 1}  空闲"
             elif len(paths) > 1:
-                labels[plot_idx].setText(f"CH{plot_idx + 1}  {len(paths)} 条曲线")
+                text = f"CH{plot_idx + 1}  {len(paths)} 条曲线"
             else:
-                sample_idx = self.ch_paths.index(paths[0]) if paths[0] in self.ch_paths else -1
-                value = channel_values[sample_idx] if sample_idx >= 0 else None
-                labels[plot_idx].setText(
+                value = latest_values.get(paths[0])
+                text = (
                     f"CH{plot_idx + 1}: {self.format_channel_value(value)}"
                     if value is not None and connected else f"CH{plot_idx + 1}: 断开"
                 )
-            labels[plot_idx].setToolTip("\n".join(paths))
+            if labels[plot_idx].text() != text:
+                labels[plot_idx].setText(text)
+            tooltip = "\n".join(paths)
+            if labels[plot_idx].toolTip() != tooltip:
+                labels[plot_idx].setToolTip(tooltip)
 
         if self.low_speed_worker:
             return
@@ -160,12 +304,13 @@ class _WindowSamplingMixin:
         pending = {}
         requests = {}
         candidates = []
+        channel_index_by_path = {path: idx for idx, path in enumerate(self.ch_paths)}
+        sliders_by_path = {}
+        for widget in self.inline_slider_widgets.values():
+            sliders_by_path.setdefault(widget.path, []).append(widget)
 
-        def collect_item(item, t_idx):
+        def collect_item(item, t_idx, tree):
             if item.data(0, self.SLIDER_CONTROL_ROLE):
-                return
-            tree = self.debug_trees.get(t_idx)
-            if not tree:
                 return
             cell_widget = tree.itemWidget(item, 2)
             if cell_widget is not None:
@@ -174,22 +319,71 @@ class _WindowSamplingMixin:
             path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
             v_type = item.text(1)
             if "{结构体/数组}" in item.text(2):
-                if item.isExpanded():
-                    for idx in range(item.childCount()):
-                        collect_item(item.child(idx), t_idx)
                 return
 
-            rect = tree.visualItemRect(item)
-            if not rect.isValid() or rect.bottom() < 0 or rect.top() > tree.viewport().height():
+            pointer_meta = item.data(0, self.POINTER_CHILD_ROLE)
+            if isinstance(pointer_meta, dict):
+                if not connected:
+                    return
+                parent_path = pointer_meta.get("parent")
+                parent_item = item.parent()
+                if parent_item is not None:
+                    # Keep the pointer descriptor itself in the same read plan
+                    # even when its row scrolled just above the viewport.
+                    collect_item(parent_item, t_idx, tree)
+                pointer_value = getattr(self, "pointer_values", {}).get(parent_path)
+                if pointer_value is None:
+                    if item.text(2) != "...":
+                        item.setText(2, "...")
+                    return
+                if int(pointer_value) == 0:
+                    if item.text(2) != "NULL":
+                        item.setText(2, "NULL")
+                    item.setToolTip(2, "空指针")
+                    return
+                offset_value = int(pointer_meta.get("offset", 0) or 0)
+                size_value = int(pointer_meta.get("size", 0) or 0)
+                if size_value <= 0:
+                    return
+                target_address = int(pointer_value) + offset_value
+                ranges = getattr(self.elf_db, "readable_ranges", None) or ()
+                if ranges and not any(
+                    int(lower) <= target_address
+                    and target_address + size_value <= int(upper)
+                    for lower, upper in ranges
+                ):
+                    if item.text(2) != "地址越界":
+                        item.setText(2, "地址越界")
+                    item.setToolTip(2, f"指针目标 0x{target_address:08X} 不在 ELF 可读段内")
+                    return
+                read_key = (target_address, size_value)
+                meta = dict(pointer_meta)
+                meta["predicted_pointer"] = int(pointer_value)
+                display_path = pointer_meta.get("display_path") or path
+                candidates.append(
+                    (
+                        (t_idx, display_path),
+                        (
+                            item,
+                            read_key,
+                            pointer_meta.get("info"),
+                            pointer_meta.get("type", ""),
+                            cell_widget,
+                            meta,
+                        ),
+                        (read_key, target_address, size_value),
+                    )
+                )
                 return
 
-            if path in self.ch_paths:
-                channel_index = self.ch_paths.index(path)
-                value = channel_values[channel_index]
+            if path in channel_index_by_path:
+                value = latest_values.get(path)
                 if value is not None and connected:
-                    for slider_widget in self._inline_sliders_for_path(path):
+                    for slider_widget in sliders_by_path.get(path, ()):
                         slider_widget.update_from_target(value)
-                item.setText(2, f"{value:.4f}" if value is not None and connected else "断开")
+                text = f"{value:.4f}" if value is not None and connected else "断开"
+                if item.text(2) != text:
+                    item.setText(2, text)
                 return
 
             tab_vars = db_vars_by_tab.get(t_idx, {})
@@ -198,7 +392,8 @@ class _WindowSamplingMixin:
             offset, base_var, _v_type = tab_vars[path]
             absolute_address = self.resolve_saved_variable_address(path, offset, base_var)
             if absolute_address is None:
-                item.setText(2, "ELF 未找到")
+                if item.text(2) != "ELF 未找到":
+                    item.setText(2, "ELF 未找到")
                 return
 
             type_info = self.type_info_for_path(path)
@@ -207,34 +402,89 @@ class _WindowSamplingMixin:
                 size, _is_float, _is_signed = infer_scalar_from_type_name(v_type)
             read_key = (absolute_address, size)
             candidates.append(
-                ((t_idx, path), (item, read_key, type_info, v_type, cell_widget),
+                ((t_idx, path),
+                 (item, read_key, type_info, v_type, cell_widget, None),
                  (read_key, absolute_address, size))
             )
 
         for tab_index in sorted(active_tabs):
             tree = self.debug_trees.get(tab_index)
-            if tree and tree.isVisible():
-                for item_index in range(tree.topLevelItemCount()):
-                    collect_item(tree.topLevelItem(item_index), tab_index)
+            if not (tree and tree.isVisible()):
+                continue
+            # Walk only rows currently inside the viewport (expanded children
+            # included), mirroring EmberProbe's visible/expanded-only sampling
+            # instead of touching every top-level row on each tick.
+            viewport_height = tree.viewport().height()
+            index = tree.indexAt(QPoint(0, 0))
+            while index.isValid():
+                item = tree.itemFromIndex(index)
+                if item is None:
+                    break
+                rect = tree.visualItemRect(item)
+                if rect.isValid() and rect.top() > viewport_height:
+                    break
+                collect_item(item, tab_index, tree)
+                index = tree.indexBelow(index)
 
         if not candidates:
+            self._sampling_table_requests = []
+            worker = getattr(self, "worker", None)
+            if worker is not None:
+                try:
+                    worker.set_table_requests([], 0.05)
+                except (RuntimeError, AttributeError):
+                    pass
             return
-        # A large watch list must not create one huge driver transaction. Only
-        # visible top-level scalars and leaves below expanded containers reach
-        # this list; rotate through them in bounded batches for fair refreshes.
+        unified_worker = getattr(self, "worker", None)
+        # Only visible top-level scalars, leaves below expanded containers and
+        # expanded read-only pointer targets reach this list. The unified
+        # worker applies its own per-cycle byte/command budget and rotates
+        # through the published rows, so publish all visible rows (bounded);
+        # the legacy fallback worker keeps its 32-row rotation.
         selected, self.low_speed_round_robin_offset = rotating_batch(
-            candidates, self.low_speed_round_robin_offset, 32
+            candidates, self.low_speed_round_robin_offset,
+            512 if unified_worker is not None else 32,
         )
         for pending_key, pending_value, request in selected:
             pending[pending_key] = pending_value
             requests[request[0]] = request
         self.low_speed_pending = pending
+        table_requests = list(requests.values())
+        backend_ready = (
+            (self.config.backend_mode == "JLINK" and self.jlink_native_instance is not None)
+            or (self.config.backend_mode == "OPENOCD" and self.openocd_link_alive)
+        )
+        if unified_worker is None and backend_ready:
+            self._sampling_table_requests = table_requests
+            self.restart_sampling_thread()
+            unified_worker = getattr(self, "worker", None)
+            if unified_worker is not None:
+                try:
+                    unified_worker.set_table_requests(table_requests, 0.05)
+                except (RuntimeError, AttributeError):
+                    pass
+                return
+        if unified_worker is not None:
+            self._sampling_table_requests = table_requests
+            try:
+                unified_worker.set_table_requests(table_requests, 0.05)
+            except (RuntimeError, AttributeError):
+                pass
+            return
+        if not backend_ready:
+            self.low_speed_pending = {}
+            return
+        if self.low_speed_worker:
+            return
         self.low_speed_worker = LowSpeedReadWorker(
             self.config,
-            list(requests.values()),
+            table_requests,
             self.jlink_native_instance,
             self.jlink_lock,
             self,
+            elf_db=getattr(self, "elf_db", None),
+            socket_cache=getattr(self, "low_speed_socket_cache", None),
+            openocd_arbiter=getattr(self, "openocd_arbiter", None),
         )
         self.low_speed_worker.finished_signal.connect(self._finish_low_speed_read)
         self.low_speed_worker.finished.connect(self.low_speed_worker.deleteLater)
@@ -253,11 +503,46 @@ class _WindowSamplingMixin:
         return str(value)
 
     def _finish_low_speed_read(self, results, error):
-        worker = self.low_speed_worker
         self.low_speed_worker = None
+        self._apply_table_results(results, error, clear_pending=True)
+        if error:
+            self._handle_backend_connection_lost(error)
+
+    def _apply_table_results(self, results, error="", clear_pending=False, attempted=None):
         pending = self.low_speed_pending
-        self.low_speed_pending = {}
-        for (_tab_index, path), (item, read_key, type_info, v_type, _queued_widget) in pending.items():
+        if clear_pending:
+            self.low_speed_pending = {}
+        if not isinstance(results, dict):
+            results = {}
+        attempted_keys = None if attempted is None else set(attempted)
+        pointer_values = getattr(self, "pointer_values", None)
+        if not isinstance(pointer_values, dict):
+            pointer_values = {}
+            self.pointer_values = pointer_values
+        sliders_by_path = {}
+        for widget in self.inline_slider_widgets.values():
+            sliders_by_path.setdefault(widget.path, []).append(widget)
+        last_good = getattr(self, "_last_good_table_values", None)
+        if not isinstance(last_good, dict):
+            last_good = {}
+            self._last_good_table_values = last_good
+        now = time.monotonic()
+        ordered_pending = list(pending.items())
+        ordered_pending = (
+            [entry for entry in ordered_pending
+             if len(tuple(entry[1])) < 6 or tuple(entry[1])[5] is None]
+            + [entry for entry in ordered_pending
+               if len(tuple(entry[1])) >= 6 and tuple(entry[1])[5] is not None]
+        )
+        for (tab_index, path), entry in ordered_pending:
+            entry = tuple(entry)
+            if len(entry) >= 6:
+                item, read_key, type_info, v_type, _queued, pointer_meta = entry[:6]
+            else:
+                item, read_key, type_info, v_type, _queued = entry[:5]
+                pointer_meta = None
+            if attempted_keys is not None and read_key not in attempted_keys:
+                continue
             if path in self.ch_paths:
                 continue
             try:
@@ -266,11 +551,67 @@ class _WindowSamplingMixin:
                     continue
                 cell_widget = tree.itemWidget(item, 2)
                 data = results.get(read_key)
+                cache_key = (tab_index, path)
+                if pointer_meta is not None:
+                    parent_path = pointer_meta.get("parent")
+                    predicted = pointer_meta.get("predicted_pointer")
+                    current_pointer = pointer_values.get(parent_path)
+                    if (current_pointer is not None and predicted is not None
+                            and int(current_pointer) != int(predicted)):
+                        # The pointer changed between planning and completion;
+                        # discard the stale target bytes and retry immediately.
+                        self._schedule_table_retry()
+                        continue
                 if data is None:
-                    if error and cell_widget is None:
-                        item.setText(2, "断开")
+                    # Struct/array members depend on the base symbol; re-resolve
+                    # before giving up so a changed layout is picked up instead
+                    # of repeatedly reading a stale address.
+                    if pointer_meta is None and ("." in path or "[" in path):
+                        try:
+                            row = self.db.get_var_map(tab_index).get(path)
+                            if row:
+                                next_offset, next_base, _next_type = row
+                                next_address = self.resolve_saved_variable_address(
+                                    path, next_offset, next_base
+                                )
+                                next_info = self.type_info_for_path(path)
+                                next_size = scalar_size(next_info) if next_info else 0
+                                if next_address is not None and (
+                                    next_address != read_key[0]
+                                    or (next_size and next_size != read_key[1])
+                                ):
+                                    self.low_speed_pending[cache_key] = (
+                                        item,
+                                        (next_address, next_size or read_key[1]),
+                                        next_info,
+                                        v_type,
+                                        cell_widget,
+                                        pointer_meta,
+                                    )
+                        except (KeyError, ValueError, TypeError):
+                            pass
+                    good = last_good.get(cache_key)
+                    if (good is not None and cell_widget is None
+                            and good.get("fails", 0) < 3
+                            and now - good.get("time", 0.0) <= 1.5):
+                        good["fails"] = good.get("fails", 0) + 1
+                        text = f"{good['text']} (上次)"
+                        if item.text(2) != text:
+                            item.setText(2, text)
+                        item.setToolTip(
+                            2,
+                            f"读取失败，显示上次采样值（{good['text']}）"
+                            + (f"\n{error}" if error else ""),
+                        )
+                    elif (error or good is not None) and cell_widget is None:
+                        if item.text(2) != "断开":
+                            item.setText(2, "断开")
+                        if good is not None:
+                            good["fails"] = good.get("fails", 0) + 1
                     continue
                 if type_info is not None and scalar_size(type_info):
+                    if type_info.get("kind") == "pointer":
+                        pointer_values[path] = int.from_bytes(data, "little", signed=False)
                     value = self.decode_value(data, type_info)
                     if isinstance(value, (int, float, bool)):
                         self.latest_values[path] = float(value)
@@ -284,14 +625,20 @@ class _WindowSamplingMixin:
                         self.latest_values[path] = int.from_bytes(
                             data, "little", signed=is_signed
                         )
-                for slider_widget in self._inline_sliders_for_path(path):
+                for slider_widget in sliders_by_path.get(path, ()):
                     slider_widget.update_from_target(self.latest_values.get(path))
                 if cell_widget is None:
-                    item.setText(2, self._format_low_speed_value(data, type_info, v_type))
+                    text = self._format_low_speed_value(data, type_info, v_type)
+                    if item.text(2) != text:
+                        item.setText(2, text)
+                    item.setToolTip(2, "")
+                    last_good[cache_key] = {
+                        "text": text,
+                        "time": now,
+                        "fails": 0,
+                    }
             except (RuntimeError, ValueError, struct.error, OverflowError):
                 continue
-        if error:
-            self._handle_backend_connection_lost(error)
 
     def inject_var_to_tree_ui(self, path, v_type, tab_idx):
         tree = self.debug_trees.get(tab_idx)

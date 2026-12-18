@@ -911,12 +911,21 @@ def validate_imports_and_elf_helpers() -> None:
         )
         fitted_y_range = list(studio.plot_widgets[0].getViewBox().viewRange()[1])
         studio.ch_time_stamps[0].append(3000.0)
-        studio.ch_buffers[0].append(100.0)
+        studio.ch_buffers[0].append(2.5)
         studio.update_plot_canvas()
         current_y_range = studio.plot_widgets[0].getViewBox().viewRange()[1]
         check(
             all(abs(current_y_range[index] - fitted_y_range[index]) < 1e-9 for index in (0, 1)),
-            "one-shot waveform fit preserves the chosen Y range as new data arrives",
+            "one-shot waveform fit keeps the chosen Y range while data stays inside it",
+        )
+        studio.ch_time_stamps[0].append(4000.0)
+        studio.ch_buffers[0].append(100.0)
+        studio.update_plot_canvas()
+        expanded_y_range = list(studio.plot_widgets[0].getViewBox().viewRange()[1])
+        check(
+            expanded_y_range[1] > 100.0 and expanded_y_range[0] < 2.5
+            and studio.canvas_fixed_ranges[0][3] >= expanded_y_range[1] - 1e-9,
+            "fitted waveform expands Y automatically when a larger peak would be clipped",
         )
         plot_x, plot_y = studio._display_plot_data(
             list(range(40_000)),
@@ -1030,6 +1039,343 @@ def validate_tcl_protocol() -> None:
         f"0x20000150: 0x{raw_value:08x} 0x45ad8000", channels, 0x20000150, 2
     )
     check(abs(decoded[0] - 3.7745) < 0.0001 and decoded[1] == 5552.0, "OpenOCD and J-Link share scalar decoding")
+
+
+def validate_sampling_plan_and_flash_helpers() -> None:
+    from types import MethodType, SimpleNamespace
+    from mcu_studio import core, workers
+    from mcu_studio.ui_parts import widgets as ui_widgets
+    from mcu_studio.ui_parts.window import backend as backend_module
+
+    check(
+        core.normalize_probe_serial(" 12345 ", "jlink") == "12345"
+        and core.normalize_probe_serial("ABC-123_45", "openocd") == "ABC-123_45"
+        and core.jlink_connection_options(
+            SimpleNamespace(probe_serial="777", adapter_speed_khz=1500)
+        ) == (777, 1500)
+        and core.jlink_connection_options(
+            SimpleNamespace(probe_serial="", adapter_speed_khz=0)
+        ) == (None, 4000),
+        "probe serial and adapter speed validate for both debug backends",
+    )
+    check(
+        core.parse_target_voltage("Info : STLINK Target voltage: 3.31V") == 3.31
+        and core.parse_target_voltage("VTref=3300 mV") == 3.3
+        and core.decode_cpuid(0x410CC601)["core"] == "Cortex-M0+"
+        and core.format_probe_chip(core.decode_cpuid(0x410CC601)).startswith("ARM Cortex-M0+"),
+        "target voltage and Cortex-M CPUID readouts decode probe info",
+    )
+
+    config = core.ProjectConfig()
+    config.backend_mode = "OPENOCD"
+    config.openocd_exe = str(PROJECT_ROOT / "runtime" / "OpenOCD" / "bin" / "openocd.exe")
+    config.interface = "cmsis-dap.cfg"
+    config.target = "stm32f0x.cfg"
+    config.probe_serial = "ABC 123"
+    config.adapter_speed_khz = 2000
+    openocd_args = config.get_openocd_args()
+    check(
+        openocd_args[openocd_args.index('adapter serial "ABC 123"') - 1] == "-c"
+        and "adapter speed 2000" in openocd_args,
+        "OpenOCD launch arguments apply probe serial binding and adapter speed",
+    )
+
+    items = [
+        ("a", 0x20000000, 4),
+        ("b", 0x20000004, 4),
+        ("c", 0x20000014, 4),
+        ("d", 0x20001000, 2),
+    ]
+    batches, groups = workers.compile_openocd_read_batches(
+        items, [(0x20000000, 0x20002000)]
+    )
+    units = [unit for batch in batches for unit in batch]
+    check(
+        len(groups) == 2
+        and groups[0]["start"] == 0x20000000
+        and groups[0]["end"] == 0x20000018
+        and [unit["byte_count"] for unit in units] == [24, 4],
+        "OpenOCD read plans merge nearby RAM ranges and align to 4 bytes",
+    )
+    chain = [(str(index), 0x20000000 + index * 32, 4) for index in range(40)]
+    chain_batches, chain_groups = workers.compile_openocd_read_batches(
+        chain, [(0x20000000, 0x20002000)]
+    )
+    chain_units = [unit for batch in chain_batches for unit in batch]
+    check(
+        len(chain_groups) == 1
+        and [unit["byte_count"] for unit in chain_units] == [1024, 228],
+        "OpenOCD read plans split merged ranges into 1024-byte transfers",
+    )
+    check(
+        workers.parse_openocd_elements("0x20000000: 0x11223344 0x55667788", 32)
+        == [0x11223344, 0x55667788]
+        and workers.parse_openocd_elements("0x20000000: 01020304", 32, force_hex=True)
+        == [0x01020304]
+        and workers.decode_openocd_read_units(
+            [{"index": 0, "group": 0, "start": 0x20000000, "byte_count": 4}],
+            {0: b"\x04\x03\x02\x01"},
+            [{"start": 0x20000000, "end": 0x20000004, "items": [("k", 0x20000000, 4)]}],
+        ) == {"k": b"\x04\x03\x02\x01"},
+        "OpenOCD read plan output decodes back to variable bytes",
+    )
+
+    budget_worker = workers.HighSpeedSamplingWorker(config, {}, 0.01)
+    table_requests = [
+        ((0x20000000 + index * 0x100, 4), 0x20000000 + index * 0x100, 4)
+        for index in range(64)
+    ]
+    selected, cursor = budget_worker._select_table_requests(False, [], table_requests)
+    budget_worker._table_cursor = cursor
+    selected_next, cursor_next = budget_worker._select_table_requests(False, [], table_requests)
+    wave_items = [
+        (("w", index), 0x30000000 + index * 0x100, 4)
+        for index in range(40)
+    ]
+    starved, _unused = budget_worker._select_table_requests(False, wave_items, table_requests)
+    check(
+        len(selected) == 32 and cursor == 32
+        and [item[1] for item in selected_next] == [item[1] for item in table_requests[32:]]
+        and cursor_next == 0 and not starved,
+        "sampling worker budgets table reads per cycle and rotates fairly",
+    )
+
+    class EmptyTclSocket:
+        def __init__(self):
+            self.commands = []
+
+        def sendall(self, payload):
+            self.commands.append(payload)
+
+        def recv(self, size):
+            return b""
+
+    deadline_sock = EmptyTclSocket()
+    deadline_worker = workers.HighSpeedSamplingWorker(config, {}, 0.01)
+    deadline_results = deadline_worker._openocd_read_all(
+        deadline_sock,
+        [("a", 0x20000000, 4), ("b", 0x20001000, 4)],
+        [],
+        deadline=time.perf_counter() - 1,
+    )
+    check(
+        not deadline_sock.commands
+        and deadline_worker._cycle_deadline_hit
+        and deadline_worker._cycle_skipped_keys == {"a", "b"}
+        and deadline_results == {"a": None, "b": None},
+        "sampling cycle deadline stops new reads and marks unattempted keys",
+    )
+
+    from PyQt6.QtWidgets import QApplication, QTreeWidget, QTreeWidgetItem
+    from mcu_studio.ui_parts.window.sampling import _WindowSamplingMixin
+    from mcu_studio.ui_parts.window.variables import _WindowVariablesMixin
+
+    application = QApplication.instance() or QApplication([])
+    pointer_info = {
+        "kind": "pointer", "name": "Point *", "size": 4,
+        "target": {
+            "kind": "struct", "name": "Point", "size": 8,
+            "members": [
+                {"name": "x", "offset": 0, "type": {
+                    "kind": "scalar", "name": "float", "size": 4, "encoding": 4,
+                }},
+                {"name": "y", "offset": 4, "type": {
+                    "kind": "scalar", "name": "int", "size": 4, "encoding": 5,
+                }},
+            ],
+        },
+    }
+
+    class PointerDummy:
+        POINTER_CHILD_ROLE = 99
+
+        def type_info_for_path(self, path):
+            return pointer_info if path == "ptr" else None
+
+    pointer_tree = QTreeWidget()
+    pointer_tree.setColumnCount(3)
+    pointer_item = QTreeWidgetItem(["ptr", "Point *", "0x20000000"])
+    pointer_tree.addTopLevelItem(pointer_item)
+    _WindowVariablesMixin.toggle_pointer_expansion(
+        PointerDummy(), pointer_tree, pointer_item, "ptr"
+    )
+    check(
+        pointer_item.childCount() == 2
+        and pointer_item.child(0).data(0, 99)["offset"] == 0
+        and pointer_item.child(1).data(0, 99)["offset"] == 4
+        and pointer_tree.topLevelItemCount() == 1,
+        "pointer watch rows expand read-only struct members with byte offsets",
+    )
+    pointer_child = pointer_item.child(0)
+    pointer_child.setText(2, "读取中...")
+
+    class SamplingDummy:
+        ch_paths = []
+        inline_slider_widgets = {}
+        latest_values = {}
+        low_speed_pending = {}
+
+        def __init__(self):
+            self.pointer_values = {"ptr": 0x20000000}
+            self._last_good_table_values = {}
+            self.retry_scheduled = 0
+
+        def decode_value(self, data, info):
+            if info.get("kind") == "pointer":
+                return f"0x{int.from_bytes(data, 'little'):08X}"
+            if info.get("encoding") == 4 and len(data) == 4:
+                return struct.unpack("<f", data)[0]
+            return int.from_bytes(data, "little", signed=info.get("encoding") in (5, 6))
+
+        def _format_low_speed_value(self, data, info, v_type):
+            if info is not None and info.get("size"):
+                value = self.decode_value(data, info)
+                return f"{value:.4f}" if isinstance(value, float) else str(value)
+            return ""
+
+        def _schedule_table_retry(self):
+            self.retry_scheduled += 1
+
+    sampling_dummy = SamplingDummy()
+    pointer_meta = dict(pointer_child.data(0, 99))
+    pointer_meta["predicted_pointer"] = 0x20000000
+    sampling_dummy.low_speed_pending = {
+        (0, "ptr"): (pointer_item, (0x20002000, 4), pointer_info, "Point *", None, None),
+        (0, "ptr->*.x"): (
+            pointer_child, (0x20000000, 4),
+            pointer_info["target"]["members"][0]["type"], "float", None, pointer_meta,
+        ),
+    }
+    _WindowSamplingMixin._apply_table_results(
+        sampling_dummy,
+        {
+            (0x20002000, 4): (0x20000100).to_bytes(4, "little"),
+            (0x20000000, 4): struct.pack("<f", 9.0),
+        },
+        "",
+    )
+    stale_discarded = (
+        sampling_dummy.pointer_values["ptr"] == 0x20000100
+        and pointer_child.text(2) == "读取中..."
+        and sampling_dummy.retry_scheduled >= 1
+    )
+    pointer_meta["predicted_pointer"] = 0x20000100
+    sampling_dummy.low_speed_pending = {
+        (0, "ptr->*.x"): (
+            pointer_child, (0x20000100, 4),
+            pointer_info["target"]["members"][0]["type"], "float", None, pointer_meta,
+        ),
+    }
+    _WindowSamplingMixin._apply_table_results(
+        sampling_dummy,
+        {(0x20000100, 4): struct.pack("<f", 2.5)},
+        "",
+        attempted={(0x20000100, 4)},
+    )
+    check(
+        stale_discarded and pointer_child.text(2) == "2.5000",
+        "pointer target revalidates descriptor and retries after pointer changes",
+    )
+
+    with tempfile.TemporaryDirectory() as directory:
+        firmware = Path(directory) / "firmware.elf"
+        firmware.write_bytes(b"firmware-content" * 16)
+        fingerprint = core.elf_firmware_fingerprint(str(firmware))
+        check(
+            fingerprint is not None
+            and fingerprint["size"] == firmware.stat().st_size
+            and len(fingerprint["sha256"]) == 64,
+            "ELF firmware fingerprint records path, size and SHA-256",
+        )
+        dummy = SimpleNamespace(
+            config=SimpleNamespace(elf_path=str(firmware)),
+            last_flashed_elf_fingerprint=fingerprint,
+            _elf_fingerprint_cache=None,
+            _firmware_mismatch_accepted=None,
+        )
+        dummy._current_elf_fingerprint = MethodType(
+            backend_module._WindowBackendMixin._current_elf_fingerprint, dummy
+        )
+        dummy._confirm_firmware_match_for_write = MethodType(
+            backend_module._WindowBackendMixin._confirm_firmware_match_for_write, dummy
+        )
+        with patch.object(
+            backend_module.QMessageBox, "warning",
+            return_value=ui_widgets.QMessageBox.StandardButton.Yes,
+        ) as warning:
+            firmware.write_bytes(b"changed-firmware" * 16)
+            confirm_ok = dummy._confirm_firmware_match_for_write()
+            confirm_cached = dummy._confirm_firmware_match_for_write()
+        check(
+            confirm_ok and confirm_cached and warning.call_count == 1,
+            "writes warn once when the current ELF differs from the last flashed firmware",
+        )
+
+        config_skip = core.ProjectConfig()
+        config_skip.backend_mode = "OPENOCD"
+        config_skip.openocd_exe = str(PROJECT_ROOT / "runtime" / "OpenOCD" / "bin" / "openocd.exe")
+        config_skip.interface = "cmsis-dap.cfg"
+        config_skip.target = "stm32f0x.cfg"
+        captured = {}
+        emitted = []
+        openocd_worker = workers.OpenOcdFlashWorker(
+            config_skip, str(firmware), skip_if_same=True
+        )
+        openocd_worker.finished_signal.connect(
+            lambda success, message, ready: emitted.append((success, message, ready))
+        )
+
+        def fake_openocd_run(command, **kwargs):
+            captured["command"] = command
+            return subprocess.CompletedProcess(command, 0, "** Verified OK **")
+
+        with patch.object(workers, "stop_managed_openocd"), patch.object(
+            workers, "launch_openocd"
+        ), patch.object(workers.subprocess, "run", side_effect=fake_openocd_run):
+            openocd_worker.run()
+        check(
+            captured["command"][-1].endswith('" preverify verify reset exit')
+            and emitted and emitted[0][0] and "跳过擦除" in emitted[0][1],
+            "OpenOCD flash skips erase when the target already matches the ELF",
+        )
+
+        commander = Path(directory) / "JLink.exe"
+        commander.touch()
+        jlink_worker = workers.ElfFlashWorker(
+            str(commander), directory, str(firmware), "Cortex-M0", "Cortex-M0",
+            skip_if_same=True,
+        )
+        jlink_events = []
+        jlink_worker.finished_signal.connect(
+            lambda success, message, link: jlink_events.append((success, message))
+        )
+        with patch.object(
+            workers.ElfFlashWorker, "_target_matches_image", return_value=True
+        ), patch.object(
+            workers.ElfFlashWorker, "_reconnect_without_reset", return_value=None
+        ), patch.object(workers.subprocess, "run") as jlink_run:
+            jlink_worker.run()
+        check(
+            not jlink_run.called
+            and jlink_events and jlink_events[0][0]
+            and "跳过擦除" in jlink_events[0][1],
+            "J-Link flash verifies first and skips erase when firmware is identical",
+        )
+
+    class DummyWindow:
+        def __init__(self, ranges):
+            self.elf_db = SimpleNamespace(writable_ranges=ranges)
+
+    from mcu_studio.ui_parts.window.variables import _WindowVariablesMixin
+
+    writable = DummyWindow([(0x20000000, 0x20001000)])
+    check(
+        _WindowVariablesMixin.is_writable_variable_address(writable, 0x20000FFC, 4)
+        and not _WindowVariablesMixin.is_writable_variable_address(writable, 0x08000000, 4)
+        and not _WindowVariablesMixin.is_writable_variable_address(writable, 0x20000FFE, 4)
+        and _WindowVariablesMixin.is_writable_variable_address(DummyWindow([]), 0x08000000, 4),
+        "variable writes are restricted to ELF writable RAM ranges",
+    )
 
 
 def validate_openocd_configuration() -> None:
@@ -1394,6 +1740,7 @@ def main() -> int:
     validate_compilation()
     validate_imports_and_elf_helpers()
     validate_tcl_protocol()
+    validate_sampling_plan_and_flash_helpers()
     validate_openocd_configuration()
     validate_openocd_flash_worker()
     validate_jlink_bitness_and_flash_command()

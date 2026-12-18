@@ -1,7 +1,17 @@
-# AI 协作入口（McuStudio V2.5.6）
+# AI 协作入口（McuStudio V2.5.7）
 
-> 给 AI 助手和新协作者的入口文档。需要完整细节时读 [`doc/AI_ARCHITECTURE.md`](doc/AI_ARCHITECTURE.md)。
-> 本文只讲**代码在哪、谁调谁、什么不能改**，不重复用户功能说明（那部分在 [`Readme.md`](Readme.md)）。
+> 给 AI 助手和新协作者的入口文档。需要完整细节时读 [`7-AI代码地图.md`](7-AI代码地图.md)。
+> 本文只讲**代码在哪、谁调谁、什么不能改**，不重复用户功能说明（那部分在 [`Readme.md`](../Readme.md)）。
+
+## 30 秒速读
+
+| 想找什么 | 先看这里 |
+| --- | --- |
+| 程序从哪启动 | `main.py` → `mcu_studio/__init__.py` → `mcu_studio.ui.run_application()` → `ui_parts/window/window.py` |
+| 主窗口为什么拆成多个文件 | `window.py` 只做 Mixin 组合，职责按 `lifecycle / elf / backend / workspace / sampling / variables / plot / close` 拆分 |
+| 采样到波形怎么走 | `HighSpeedSamplingWorker` → `data_received` → `handle_high_speed_data` → `update_plot_canvas` |
+| 关窗口为什么用 `os._exit` | 标题栏 X 走强制退出路径，避免卡在 J-Link DLL 或 SQLite 写锁（见 5.5 节） |
+| AI / MCP 在哪里 | `mcu_studio/ai_bridge.py`（HTTP 桥）+ `mcp/`（服务器/客户端/配置/CLI）+ `ui_parts/mcp_dialog.py` |
 
 ## 1. 项目一句话
 
@@ -10,7 +20,7 @@ Cortex-M 实时变量监视/在线调参工具：解析 ELF/AXF 的符号与 DWA
 ## 2. 入口与构建边界
 
 ```
-main.py                         # 唯一进程入口（--self-test 走离屏自检）
+main.py                         # 唯一进程入口（--self-test 离屏自检；--mcp 运行 stdio MCP 服务器）
 └─ mcu_studio.run_application() # 包级延迟导入
    └─ mcu_studio.ui.run_application()          # 门面
       └─ mcu_studio.ui_parts.window.window.run_application()
@@ -32,7 +42,7 @@ mcu_studio/
 ├─ core.py              # ELF/DWARF、数据库、配置、探针发现、OpenOCD 进程
 ├─ spectrum.py          # FFT 纯计算
 ├─ workers.py           # 全部 QThread 后台任务
-├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 doc/AI_BRIDGE.md）
+├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 8-AI接入与MCP.md）
 ├─ ui.py                # 门面（re-export + __all__）
 └─ ui_parts/
    ├─ common.py         # 统一导入层（标准库/Qt/core/workers/spectrum）+ 常量
@@ -41,6 +51,7 @@ mcu_studio/
    ├─ dialogs.py        # ELF 变量、J-Link 器件、解析器对话框
    ├─ sliders.py        # 滑条辅助函数与控件
    ├─ login.py          # 登录/配置窗口
+   ├─ mcp_dialog.py     # AI 接入：MCP 客户端配置与连通性检测对话框
    └─ window/
       ├─ window.py      # MCUStudioWindow（组合 Mixin + 信号 + 类常量）
       ├─ lifecycle.py   # __init__ / init_ui / 标签页 / 键盘
@@ -51,6 +62,8 @@ mcu_studio/
       ├─ variables.py   # 变量树、通道绑定、滑条、写值
       ├─ plot.py        # 波形/FFT/测量/绘图菜单
       └─ close.py       # 关闭路径
+mcp/                    # 全部 MCP/Agent 接入代码（纯标准库）：
+                        #   server.py / tools.py / bridge_client.py / configs.py / cli.py / tests/
 ```
 
 依赖只能向下：`ui.py → window/window.py → window/*.py → {login,dialogs,sliders} → widgets → {theme,common} → core/workers/spectrum`。
@@ -144,6 +157,7 @@ closeEvent（close.py）
 ```bash
 python -m compileall -q mcu_studio
 python tools/validate_project.py      # 约 7 秒，含 500 组组合场景
+python -m unittest discover -s mcp/tests -v   # MCP 协议、工具与客户端配置
 python main.py --self-test report.json
 ```
 
@@ -168,7 +182,9 @@ python main.py --self-test report.json
 ## 9. AI 接入（本机 HTTP + MCP）
 
 - 登录页勾选“开启 AI 接入”后，配置键 `ai_bridge_enabled=1` 存入 `config_cache`；`MCUStudioWindow.__init__` 末尾通过 `QTimer.singleShot(0, self.start_ai_bridge)` 启动 `mcu_studio/ai_bridge.py` 的 `AiBridge`；关闭路径（`_force_close_from_titlebar` 和优雅关闭）都会调用 `stop_ai_bridge()`。
-- 默认监听 `127.0.0.1:8765`，占用时自动换端口；端口、令牌、PID、版本写入 `%TEMP%\mcu_studio_bridge.json`。
+- 默认监听 `127.0.0.1:8765`，占用时自动换端口；端口、令牌、PID、版本、配置档写入用户级实例注册表 `%LOCALAPPDATA%\McuStudio\agent-bridges\<pid>.json`（`mcp/bridge_client.py` 提供路径与原子写入），并兼容写入旧版 `%TEMP%\mcu_studio_bridge.json`。停止时清理本进程条目。
 - 每个 HTTP 请求经 `_Dispatcher` 的 queued 信号切回 GUI 线程执行，复用现有窗口方法；数据库和 Qt 对象只从 GUI 线程访问。
-- 端点列表与客户端见 [`doc/AI_BRIDGE.md`](doc/AI_BRIDGE.md)；命令行客户端 `tools/mcu_agent.py`；零依赖 stdio MCP 服务器 `tools/mcp_mcu_studio.py`（20 个工具）。
-- 权限不设限制（可写值、烧录、复位、清空历史、关闭程序），只靠回环绑定和发现文件中的令牌保护。修改关闭/启动逻辑时保持 `start_ai_bridge()/stop_ai_bridge()` 的配对调用。
+- `mcp/` 是唯一 MCP 代码目录：`tools.py` 工具清单/schema/注解/路由单一真源；`server.py` stdio 协议、进度通知与取消；`bridge_client.py` 注册表/发现文件定位、多实例选择与 HTTP 调用；`configs.py` 客户端配置合并/移除/连通性检测；`cli.py` 命令行客户端。不从 `tools/` 复制旧脚本。
+- 界面：登录页“MCP 客户端配置…”/“复制 MCP 配置”，工作站顶部“AI 接入”按钮，对话框 `ui_parts/mcp_dialog.py`。写入只合并 `mcu-studio` 条目并保留其他服务器/设置；客户端配置不含端口/token；打包版启动命令 `Mcu_Studio.exe --mcp`。
+- 权限不设逐工具限制（只需登录页一个开关；可写值、烧录、复位、清空历史、关闭程序），工具注解仅提示读取/破坏性；安全依靠回环绑定与实例文件中的令牌。修改关闭/启动逻辑时保持 `start_ai_bridge()/stop_ai_bridge()` 的配对调用。
+- 详细端点、工具清单与客户端路径见 [`8-AI接入与MCP.md`](8-AI接入与MCP.md) 与 [`mcp/README.md`](../mcp/README.md)。新增或修改 `mcp/` 代码后运行 `python -m unittest discover -s mcp/tests -v`。

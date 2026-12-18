@@ -47,6 +47,16 @@ def packaged_self_test(report_path="") -> int:
             workers.VariableWriteWorker.__name__, core.ElfDatabase.__name__,
             "pyqtgraph.PlotWidget", "LoginConfigDialog",
         ])
+        from mcp import configs as mcp_configs
+        from mcp import tools as mcp_tools
+
+        if len(mcp_tools.TOOLS) != 20:
+            raise RuntimeError(f"Unexpected MCP tool count: {len(mcp_tools.TOOLS)}")
+        report["checks"].append("mcp.tools")
+        mcp_result = mcp_configs.test_connection(timeout=15.0)
+        if not mcp_result.get("ok"):
+            raise RuntimeError("Packaged MCP stdio handshake failed: " + str(mcp_result.get("error")))
+        report["checks"].append(f"mcp.stdio:{mcp_result.get('toolCount')}")
         report["ok"] = True
     except BaseException:
         report["error"] = traceback.format_exc()
@@ -59,6 +69,10 @@ def packaged_self_test(report_path="") -> int:
 
 
 if __name__ == "__main__":
+    if "--mcp" in sys.argv:
+        from mcp.server import main as mcp_main
+
+        raise SystemExit(mcp_main())
     if "--self-test" in sys.argv:
         index = sys.argv.index("--self-test")
         report_file = sys.argv[index + 1] if index + 1 < len(sys.argv) else ""

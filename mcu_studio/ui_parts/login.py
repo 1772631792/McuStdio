@@ -11,6 +11,7 @@ from .common import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QIntValidator,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -25,6 +26,7 @@ from .common import (
     discover_openocd_executables,
     jlink_dll_path,
     json,
+    normalize_probe_serial,
     os,
     pylink,
     re,
@@ -193,6 +195,20 @@ class LoginConfigDialog(QDialog):
         form.addRow(self.lbl_ocd_intf, self.h_ocd_intf)
         form.addRow(self.lbl_ocd_targ, self.h_ocd_targ)
 
+        self.probe_serial_edit = QLineEdit()
+        self.probe_serial_edit.setPlaceholderText("留空自动选择；多探针时填写探针序列号")
+        self.probe_serial_edit.setToolTip(
+            "多探针绑定时填写序列号：J-Link 为十进制序列号，OpenOCD 对应 adapter serial"
+        )
+        self.adapter_speed_edit = QLineEdit()
+        self.adapter_speed_edit.setPlaceholderText("自动/默认（0 表示沿用配置文件速度）")
+        self.adapter_speed_edit.setValidator(QIntValidator(0, 100000, self))
+        self.adapter_speed_edit.setToolTip(
+            "SWD/JTAG 适配器速度（kHz）：J-Link 用于 connect 速度，OpenOCD 写入 adapter speed"
+        )
+        form.addRow("探针序列号", self.probe_serial_edit)
+        form.addRow("适配器速度 (kHz)", self.adapter_speed_edit)
+
         self.log_checkbox = QCheckBox("在独立窗口显示 OpenOCD 日志")
         self.lbl_openocd_reset_hint = QLabel("连接或重连 OpenOCD 可能复位 MCU")
         self.lbl_openocd_reset_hint.setObjectName("fieldHint")
@@ -210,10 +226,25 @@ class LoginConfigDialog(QDialog):
         self.ai_bridge_checkbox = QCheckBox("开启 AI 接入（本机 HTTP + MCP，自动选端口）")
         self.ai_bridge_checkbox.setToolTip(
             "勾选后进入工作站自动启动本机控制接口：默认 127.0.0.1:8765，占用时自动换空闲端口。\n"
-            "端口与访问令牌写入 %TEMP%\\mcu_studio_bridge.json，其他 AI 可通过 HTTP 或 MCP 直接调用；\n"
+            "端口与访问令牌写入本机用户级实例注册表（并兼容旧版 %TEMP%\\mcu_studio_bridge.json），其他 AI 可通过 HTTP 或 MCP 直接调用；\n"
             "开启后 AI 拥有与本软件相同的权限（读取、写值、烧录、复位、清空历史、导出、关闭等）。"
         )
-        form.addRow("AI 接口", self.ai_bridge_checkbox)
+        self.btn_ai_config = QPushButton("MCP 客户端配置…")
+        self.btn_ai_config.setToolTip("查看 AI 接口状态，一键写入/更新/移除常见 MCP 客户端配置，或检测 MCP 连通性")
+        self.btn_ai_config.clicked.connect(self.open_ai_access_dialog)
+        self.btn_ai_copy = QPushButton("复制 MCP 配置")
+        self.btn_ai_copy.setToolTip("复制通用 MCP JSON 配置片段（不包含端口和令牌，程序重启后无需重配）")
+        self.btn_ai_copy.clicked.connect(self.copy_ai_mcp_config)
+        ai_row = QHBoxLayout()
+        ai_row.setContentsMargins(0, 0, 0, 0)
+        ai_row.setSpacing(6)
+        ai_row.addWidget(self.ai_bridge_checkbox)
+        ai_row.addStretch()
+        ai_row.addWidget(self.btn_ai_config)
+        ai_row.addWidget(self.btn_ai_copy)
+        ai_field = QWidget()
+        ai_field.setLayout(ai_row)
+        form.addRow("AI 接口", ai_field)
 
         layout.addLayout(form)
         status_panel = QFrame()
@@ -674,6 +705,32 @@ class LoginConfigDialog(QDialog):
         if saved_targ: self._set_combo_config_value(self.target_combo, saved_targ)
         self.log_checkbox.setChecked(self.db.get_config("show_openocd_log", "0") == "1")
         self.ai_bridge_checkbox.setChecked(self.db.get_config("ai_bridge_enabled", "0") == "1")
+        self.probe_serial_edit.setText(self.db.get_config("probe_serial", "") or "")
+        saved_speed = str(self.db.get_config("adapter_speed_khz", "") or "").strip()
+        self.adapter_speed_edit.setText("" if saved_speed in ("", "0") else saved_speed)
+
+    def open_ai_access_dialog(self):
+        from .mcp_dialog import McpAccessDialog
+
+        McpAccessDialog(self).exec()
+
+    def copy_ai_mcp_config(self):
+        from mcp import configs
+
+        QApplication.clipboard().setText(configs.generic_snippet())
+        self.btn_ai_copy.setText("已复制")
+        QTimer.singleShot(2000, lambda: self.btn_ai_copy.setText("复制 MCP 配置"))
+
+    def _read_probe_options(self, family):
+        serial = normalize_probe_serial(self.probe_serial_edit.text().strip(), family)
+        raw_speed = self.adapter_speed_edit.text().strip()
+        try:
+            speed = int(raw_speed) if raw_speed else 0
+        except ValueError as exc:
+            raise ValueError("适配器速度必须是 0..100000 的整数 kHz") from exc
+        if not 0 <= speed <= 100000:
+            raise ValueError("适配器速度必须是 0..100000 的整数 kHz")
+        return serial, speed
 
     def handle_connect(self):
         if hasattr(self, 'detect_timer'): self.detect_timer.stop()
@@ -692,6 +749,7 @@ class LoginConfigDialog(QDialog):
             self.config.show_log_window = self.log_checkbox.isChecked()
 
             try:
+                self.config.probe_serial, self.config.adapter_speed_khz = self._read_probe_options("openocd")
                 validate_openocd_config(self.config)
             except Exception as exc:
                 message = self._friendly_openocd_error(exc)
@@ -709,6 +767,7 @@ class LoginConfigDialog(QDialog):
                 jlink_dll_path(self.config.jlink_dll_dir)
                 if not self.config.jlink_device or not self.config.jlink_connect_device:
                     raise ValueError("J-Link 芯片型号不能为空")
+                self.config.probe_serial, self.config.adapter_speed_khz = self._read_probe_options("jlink")
             except Exception as exc:
                 self.lbl_hardware_status.setText(f"J-Link 配置无效：{exc}")
                 QMessageBox.critical(self, "J-Link 配置无效", str(exc))
@@ -717,6 +776,8 @@ class LoginConfigDialog(QDialog):
         self.db.save_config("elf_path", self.config.elf_path)
         self.db.save_config("backend_mode", self.config.backend_mode)
         self.db.save_config("theme_mode", self.config.theme_mode)
+        self.db.save_config("probe_serial", self.config.probe_serial)
+        self.db.save_config("adapter_speed_khz", str(self.config.adapter_speed_khz))
         self.db.save_config(
             "ai_bridge_enabled", "1" if self.ai_bridge_checkbox.isChecked() else "0"
         )

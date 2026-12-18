@@ -140,6 +140,10 @@ class _WindowCloseMixin:
             event.ignore()
             return
         self.save_workspace_state()
+        try:
+            self._invalidate_plot_history()
+        except Exception:
+            pass
         if hasattr(self, 'elf_watch_timer'): self.elf_watch_timer.stop()
         for window in list(getattr(self, "detached_debug_windows", {}).values()):
             window._reattaching = True

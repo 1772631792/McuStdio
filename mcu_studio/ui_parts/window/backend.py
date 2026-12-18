@@ -9,8 +9,16 @@ from ..common import (
     QColor,
     QTimer,
     QVariantAnimation,
+    connect_openocd_tcl,
+    decode_cpuid,
+    elf_firmware_fingerprint,
+    format_probe_chip,
+    jlink_connection_options,
+    json,
     os,
+    parse_target_voltage,
     re,
+    receive_tcl_response,
     socket,
     stop_managed_openocd,
     validate_openocd_config,
@@ -46,6 +54,173 @@ class _WindowBackendMixin:
             self.flash_progress.setRange(0, 100)
             self.flash_progress.setValue(value)
         self.flash_status_widget.setToolTip(details)
+
+    def _current_elf_fingerprint(self):
+        path = os.path.abspath(self.config.elf_path) if self.config.elf_path else ""
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        key = (path, int(stat.st_mtime_ns), int(stat.st_size))
+        cache = getattr(self, "_elf_fingerprint_cache", None)
+        if isinstance(cache, dict) and cache.get("key") == key:
+            return dict(cache.get("value") or {})
+        fingerprint = elf_firmware_fingerprint(path)
+        if fingerprint is None:
+            return None
+        self._elf_fingerprint_cache = {"key": key, "value": dict(fingerprint)}
+        return fingerprint
+
+    def _firmware_matches_last_flash(self):
+        record = getattr(self, "last_flashed_elf_fingerprint", None)
+        if not isinstance(record, dict) or not record.get("sha256"):
+            return False
+        current = self._current_elf_fingerprint()
+        return bool(current and current.get("sha256") == record.get("sha256"))
+
+    def _record_flashed_firmware(self, fingerprint=None):
+        fingerprint = fingerprint or self._current_elf_fingerprint()
+        if not isinstance(fingerprint, dict) or not fingerprint.get("sha256"):
+            self._pending_flash_fingerprint = None
+            return
+        record = dict(fingerprint)
+        self.last_flashed_elf_fingerprint = record
+        self._firmware_mismatch_accepted = None
+        try:
+            self.db.save_config(
+                "last_flashed_elf_fingerprint",
+                json.dumps(record, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception:
+            pass
+        self._pending_flash_fingerprint = None
+
+    def _confirm_firmware_match_for_write(self):
+        record = getattr(self, "last_flashed_elf_fingerprint", None)
+        if not isinstance(record, dict) or not record.get("sha256"):
+            return True
+        current = self._current_elf_fingerprint()
+        if current is None or current.get("sha256") == record.get("sha256"):
+            return True
+        mismatch_key = (record.get("sha256"), current.get("sha256"))
+        if getattr(self, "_firmware_mismatch_accepted", None) == mismatch_key:
+            return True
+        last_name = os.path.basename(record.get("path") or "上次烧录固件")
+        answer = QMessageBox.warning(
+            self,
+            "固件与当前 ELF 不一致",
+            f"当前 ELF/AXF 与上次成功烧录的固件内容不一致：\n\n"
+            f"上次烧录：{last_name}\n当前文件：{os.path.basename(current.get('path') or '')}\n\n"
+            "继续写入可能把数据写到错误的地址，导致程序异常。是否仍要继续写入？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._firmware_mismatch_accepted = mismatch_key
+        return True
+
+    def _openocd_probe_log_text(self):
+        path = getattr(self.config, "openocd_log_path", "")
+        if not path or not os.path.isfile(path):
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                return stream.read()[-65536:]
+        except OSError:
+            return ""
+
+    def _refresh_probe_info(self):
+        cpuid = None
+        voltage = None
+        serial = ""
+        source = ""
+        if self.config.backend_mode == "JLINK":
+            link = getattr(self, "jlink_native_instance", None)
+            if link is not None:
+                try:
+                    status = link.hardware_status
+                    millivolts = int(getattr(status, "VTarget", 0) or 0)
+                    if millivolts > 0:
+                        voltage = millivolts / 1000.0
+                except Exception:
+                    pass
+                try:
+                    with self.jlink_lock:
+                        words = link.memory_read32(0xE000ED00, 1)
+                    if words:
+                        cpuid = decode_cpuid(words[0])
+                except Exception:
+                    pass
+                try:
+                    serial = str(link.serial_number or "")
+                except Exception:
+                    serial = ""
+                source = "J-Link"
+        elif getattr(self, "openocd_link_alive", False):
+            log_text = self._openocd_probe_log_text()
+            voltage = parse_target_voltage(log_text)
+            try:
+                sock = connect_openocd_tcl(self.config, timeout=0.3)
+                try:
+                    sock.settimeout(0.5)
+                    sock.sendall(b"mdw 0xE000ED00\x1a")
+                    response = receive_tcl_response(sock)
+                    match = re.search(r":\s*(?:0x)?([0-9a-fA-F]{8})\b", response)
+                    if match:
+                        cpuid = decode_cpuid(int(match.group(1), 16))
+                finally:
+                    sock.close()
+            except Exception:
+                pass
+            source = "OpenOCD"
+        if not serial:
+            serial = str(getattr(self.config, "probe_serial", "") or "")
+        if cpuid and cpuid.get("raw") in ("0x00000000", "0xFFFFFFFF"):
+            cpuid = None
+        self.probe_info = {
+            "chip": format_probe_chip(cpuid) if cpuid else "",
+            "cpuid": cpuid,
+            "voltage": voltage,
+            "serial": serial,
+            "source": source,
+        }
+        label = getattr(self, "lbl_probe_info", None)
+        if label is None:
+            return
+        parts = []
+        if cpuid:
+            parts.append(format_probe_chip(cpuid))
+        if voltage is not None:
+            parts.append(
+                f"电压异常 {voltage:.2f}V" if voltage <= 0.5 else f"{voltage:.2f} V"
+            )
+        label.setText(" · ".join(parts))
+        tips = []
+        if cpuid:
+            tips.append(
+                f"芯片 ID：{format_probe_chip(cpuid)} "
+                f"(CPUID {cpuid['raw']} · {cpuid['implementer']} "
+                f"{cpuid['partno']} · {cpuid['revision']})"
+            )
+        if voltage is not None:
+            tips.append(f"目标电压：{voltage:.2f} V")
+        elif source:
+            tips.append("目标电压：当前探针/日志未提供")
+        if serial:
+            tips.append(f"探针序列号：{serial}")
+        if source:
+            tips.append(f"后端：{source}")
+        label.setToolTip("\n".join(tips))
+
+    def _clear_probe_info(self):
+        self.probe_info = {}
+        label = getattr(self, "lbl_probe_info", None)
+        if label is not None:
+            label.setText("")
+            label.setToolTip("探针信息：目标电压 / 芯片 ID")
 
     def trigger_manual_mcu_reset(self):
         answer = QMessageBox.question(
@@ -102,6 +277,9 @@ class _WindowBackendMixin:
         self.btn_flash.setText("正在烧录…")
         self.lbl_status_text.setText("正在烧录 ELF/AXF（界面仍可响应）")
         self._set_flash_progress("running", details=elf_path)
+        skip_if_same = self._firmware_matches_last_flash()
+        self._pending_flash_fingerprint = self._current_elf_fingerprint()
+        serial_no, speed_khz = jlink_connection_options(self.config)
         self.flash_sequence_active = True
         self.backend_suspended = True
         self.variable_write_worker.cancel_pending()
@@ -110,7 +288,8 @@ class _WindowBackendMixin:
         self.jlink_native_instance = None
         self.variable_write_worker.update_jlink(None)
         self.pending_flash_args = (
-            commander, jlink_dir, elf_path, device, self.config.jlink_connect_device
+            commander, jlink_dir, elf_path, device, self.config.jlink_connect_device,
+            skip_if_same, speed_khz, "" if serial_no is None else str(serial_no),
         )
         if old_link:
             self._close_native_link_async(old_link, next_action="flash")
@@ -131,6 +310,8 @@ class _WindowBackendMixin:
         self.btn_flash.setText("正在烧录…")
         self.lbl_status_text.setText("正在通过 OpenOCD 烧录 ELF/AXF（界面仍可响应）")
         self._set_flash_progress("running", details=elf_path)
+        skip_if_same = self._firmware_matches_last_flash()
+        self._pending_flash_fingerprint = self._current_elf_fingerprint()
         self.flash_sequence_active = True
         self.backend_suspended = True
         self.variable_write_worker.cancel_pending()
@@ -142,7 +323,9 @@ class _WindowBackendMixin:
                 pass
         self.tcl_socket = None
         self.openocd_link_alive = False
-        self.openocd_flash_worker = OpenOcdFlashWorker(self.config, elf_path, self)
+        self.openocd_flash_worker = OpenOcdFlashWorker(
+            self.config, elf_path, self, skip_if_same=skip_if_same
+        )
         self.openocd_flash_worker.finished_signal.connect(self.handle_openocd_flash_finished)
         self.openocd_flash_worker.finished.connect(self.openocd_flash_worker.deleteLater)
         self.openocd_flash_worker.start()
@@ -153,7 +336,7 @@ class _WindowBackendMixin:
         if not args:
             return
         self.flash_worker = ElfFlashWorker(
-            *args, self
+            *args, parent=self
         )
         self.flash_worker.finished_signal.connect(self.handle_flash_finished)
         self.flash_worker.finished.connect(self.flash_worker.deleteLater)
@@ -227,10 +410,13 @@ class _WindowBackendMixin:
         self.btn_flash.setEnabled(True)
         self.lbl_status_text.setText("烧录完成" if success else "烧录失败")
         if success:
+            self._record_flashed_firmware(self._pending_flash_fingerprint)
+            self._refresh_probe_info()
             reload_ok, reload_message = self.reload_elf_symbols(show_message=False, source="flash")
             message += f"\n\n{'✓' if reload_ok else '⚠'} {reload_message}"
             self._set_flash_progress("success", details=message)
         else:
+            self._pending_flash_fingerprint = None
             self._set_elf_update_pending(self.elf_update_pending)
             self.restart_sampling_thread()
             self._set_flash_progress("failed", details=message)
@@ -254,6 +440,7 @@ class _WindowBackendMixin:
             self.restart_sampling_thread()
 
         if success:
+            self._record_flashed_firmware(self._pending_flash_fingerprint)
             reload_ok, reload_message = self.reload_elf_symbols(show_message=False, source="flash")
             message += f"\n\n{'✓' if reload_ok else '⚠'} {reload_message}"
             if backend_ready:
@@ -263,6 +450,7 @@ class _WindowBackendMixin:
                 self.lbl_status_text.setText("烧录完成，OpenOCD 调试连接恢复失败")
                 self._set_flash_progress("warning", details=message)
         else:
+            self._pending_flash_fingerprint = None
             self._set_elf_update_pending(self.elf_update_pending)
             self.lbl_status_text.setText("OpenOCD 烧录失败")
             self._set_flash_progress("failed", details=message)
@@ -274,6 +462,7 @@ class _WindowBackendMixin:
         self._execute_flash_animation(self.btn_reconnect, "#00b0ff", "")
         self.backend_suspended = True
         self.backend_disconnect_reason = ""
+        self._clear_probe_info()
         self.variable_write_worker.cancel_pending()
         self.stop_sampling_thread()
         self.btn_disconnect.setEnabled(False)
@@ -343,6 +532,7 @@ class _WindowBackendMixin:
             return
         self.backend_suspended = True
         self.backend_disconnect_reason = ""
+        self._clear_probe_info()
         self.variable_write_worker.cancel_pending()
         self.stop_sampling_thread()
         if self.tcl_socket:
@@ -430,6 +620,8 @@ class _WindowBackendMixin:
         else:
             self.lbl_status_text.setText("通信后端重连完成" if connected else "通信后端重连失败")
         self.lbl_status_text.setToolTip(str(reload_message or ""))
+        if connected:
+            self._refresh_probe_info()
         self.restart_sampling_thread()
 
     def _execute_flash_animation(self, button, target_color, base_style=""):

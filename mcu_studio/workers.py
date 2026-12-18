@@ -2,26 +2,34 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import socket
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from .core import (
     ElfDatabase,
+    build_openocd_bulk_read_command,
+    build_openocd_write_command,
     connect_openocd_tcl,
+    decode_openocd_bulk_read_response,
     decode_openocd_memory_response,
     decode_sample_value,
+    elf_flash_segments,
     infer_scalar_from_type_name,
+    jlink_connection_options,
     jlink_dll_path,
     launch_openocd,
     receive_tcl_response,
+    sample_envelope,
     scan_debugger_installations,
     scalar_size,
     stop_managed_openocd,
@@ -32,6 +40,18 @@ try:
     import pylink
 except ImportError:
     pylink = None
+
+
+class VariableWriteError(RuntimeError):
+    """Write validation, protocol or read-back mismatch failure."""
+
+
+class VariableWriteConnectionError(VariableWriteError):
+    """Probe/transport failure that invalidates the backend link."""
+
+
+def _is_word_aligned_write(address, data):
+    return len(data) > 0 and len(data) % 4 == 0 and int(address) % 4 == 0
 
 
 class DebuggerDiscoveryWorker(QThread):
@@ -75,8 +95,15 @@ class ElfParseWorker(QThread):
             self.result_ready.emit(False, None, str(exc))
 
 
-def build_contiguous_read_blocks(channels, max_bytes=256):
-    """Group only touching/overlapping addresses, never unsafe unread gaps."""
+def _range_contains(ranges, start, end):
+    for range_start, range_end in ranges or ():
+        if range_start <= start and end <= range_end:
+            return True
+    return False
+
+
+def build_contiguous_read_blocks(channels, max_bytes=512, max_gap=0, allowed_ranges=None):
+    """Group nearby addresses, optionally across small gaps inside one ELF range."""
     blocks = []
     for channel in sorted(channels, key=lambda item: (item["addr"], item["width"])):
         start = int(channel["addr"])
@@ -84,12 +111,159 @@ def build_contiguous_read_blocks(channels, max_bytes=256):
         if blocks:
             block = blocks[-1]
             merged_end = max(block[1], end)
-            if start <= block[1] and merged_end - block[0] <= int(max_bytes):
+            gap = max(0, start - block[1])
+            within_size = merged_end - block[0] <= int(max_bytes)
+            touching = start <= block[1]
+            gap_ok = (
+                not touching
+                and gap <= int(max_gap)
+                and allowed_ranges is not None
+                and _range_contains(allowed_ranges, block[0] & ~0x3, (merged_end + 3) & ~0x3)
+            )
+            if within_size and (touching or gap_ok):
                 block[1] = merged_end
                 block[2].append(channel)
                 continue
         blocks.append([start, end, [channel]])
     return [(start, end - start, members) for start, end, members in blocks]
+
+
+def read_jlink_raw_blocks(jlink, read_blocks):
+    """Read aligned 32-bit words and return raw little-endian bytes per channel."""
+    raw = {}
+    for block_start, block_size, members in read_blocks:
+        aligned_start = int(block_start) & ~0x3
+        aligned_end = (int(block_start) + int(block_size) + 3) & ~0x3
+        word_count = (aligned_end - aligned_start) // 4
+        words = jlink.memory_read32(aligned_start, word_count)
+        if not words or len(words) < word_count:
+            raise RuntimeError("J-Link contiguous read returned too few words")
+        block = b"".join(
+            int(word & 0xFFFFFFFF).to_bytes(4, "little")
+            for word in words[:word_count]
+        )
+        for channel in members:
+            offset = int(channel["addr"]) - aligned_start
+            width = int(channel["width"])
+            raw[channel["ch_idx"]] = block[offset:offset + width]
+    return raw
+
+
+def write_jlink_bytes(jlink, address, data):
+    """Write one variable with the narrowest naturally aligned J-Link call."""
+    address = int(address)
+    data = bytes(data)
+    size = len(data)
+    if size == 1:
+        jlink.memory_write8(address, [data[0]])
+    elif size == 2 and address % 2 == 0 and hasattr(jlink, "memory_write16"):
+        jlink.memory_write16(address, [int.from_bytes(data, "little")])
+    elif size == 4 and address % 4 == 0 and hasattr(jlink, "memory_write32"):
+        jlink.memory_write32(address, [int.from_bytes(data, "little")])
+    elif size == 8 and address % 4 == 0 and hasattr(jlink, "memory_write32"):
+        jlink.memory_write32(address, [
+            int.from_bytes(data[:4], "little"),
+            int.from_bytes(data[4:], "little"),
+        ])
+    else:
+        jlink.memory_write8(address, list(data))
+
+
+class _DeadlineWaiter:
+    """Wait until a monotonic deadline with high-resolution sleep + short spin."""
+
+    def __init__(self, spin_seconds=0.0008):
+        self._spin = max(0.0, float(spin_seconds))
+        self._timer_handle = None
+        self._ctypes = None
+        self._wintypes = None
+        self._set_timer = None
+        self._wait = None
+        self._close = None
+        if os.name == "nt":
+            self._init_windows_timer()
+
+    def _init_windows_timer(self):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = kernel32.CreateWaitableTimerExW
+            create.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+            create.restype = wintypes.HANDLE
+            set_timer = kernel32.SetWaitableTimer
+            set_timer.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.LARGE_INTEGER),
+                wintypes.LONG,
+                wintypes.LPVOID,
+                wintypes.LPVOID,
+                wintypes.BOOL,
+            ]
+            set_timer.restype = wintypes.BOOL
+            wait = kernel32.WaitForSingleObject
+            wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            wait.restype = wintypes.DWORD
+            close = kernel32.CloseHandle
+            close.argtypes = [wintypes.HANDLE]
+            close.restype = wintypes.BOOL
+            handle = create(None, None, 0x2, 0x1F0003)
+            if handle:
+                self._ctypes = ctypes
+                self._wintypes = wintypes
+                self._set_timer = set_timer
+                self._wait = wait
+                self._close = close
+                self._timer_handle = handle
+        except Exception:
+            self._timer_handle = None
+
+    def close(self):
+        handle = getattr(self, "_timer_handle", None)
+        if handle:
+            try:
+                self._close(handle)
+            except Exception:
+                pass
+            self._timer_handle = None
+
+    def wait_until(self, deadline, should_stop=None):
+        while True:
+            if should_stop is not None and should_stop():
+                return False
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return True
+            # Keep stop() responsive for very low sampling rates.
+            chunk = min(remaining, 0.1)
+            end = deadline if chunk >= remaining else time.perf_counter() + chunk
+            spin = min(self._spin, end - time.perf_counter())
+            sleep_for = (end - time.perf_counter()) - spin
+            if sleep_for > 0.0002:
+                slept = False
+                if self._timer_handle:
+                    try:
+                        due = -max(1, int(sleep_for * 1e7))
+                        large_integer = self._wintypes.LARGE_INTEGER(due)
+                        if self._set_timer(
+                            self._timer_handle,
+                            self._ctypes.byref(large_integer),
+                            0,
+                            None,
+                            None,
+                            False,
+                        ):
+                            self._wait(self._timer_handle, 0xFFFFFFFF)
+                            slept = True
+                    except Exception:
+                        slept = False
+                if not slept:
+                    time.sleep(max(0.0, sleep_for))
+            while time.perf_counter() < end:
+                if should_stop is not None and should_stop():
+                    return False
+            if chunk >= remaining:
+                return True
 
 
 def read_jlink_blocks(jlink, read_blocks):
@@ -116,27 +290,261 @@ def read_jlink_blocks(jlink, read_blocks):
             packet[channel["ch_idx"]] = decode_sample_value(raw, channel)
     return packet
 
+OPENOCD_MAX_BATCH_GROUPS = 8
+OPENOCD_MAX_BATCH_BYTES = 1024
+OPENOCD_MAX_READ_GAP = 32
+OPENOCD_SCATTER_MAX_SEGMENTS = 64
+OPENOCD_SCATTER_MAX_BYTES = 4096
+SAMPLING_CYCLE_MAX_BYTES = 4096
+SAMPLING_CYCLE_MAX_COMMANDS = 32
+SAMPLING_MAX_TABLE_REQUESTS = 512
+
+
+def _range_contains_range(ranges, start, end):
+    for range_start, range_end in ranges or ():
+        if range_start <= start and end <= range_end:
+            return True
+    return False
+
+
+def openocd_transfer_shape(address, byte_count):
+    """Pick the narrowest natural OpenOCD transfer width for an aligned range."""
+    address = int(address)
+    byte_count = int(byte_count)
+    if address % 4 == 0 and byte_count % 4 == 0:
+        return (32, 4, byte_count // 4)
+    if address % 2 == 0 and byte_count % 2 == 0:
+        return (16, 2, byte_count // 2)
+    return (8, 1, byte_count)
+
+
+def compile_openocd_read_batches(items, readable_ranges=None):
+    """Compile ``(key, address, size)`` items into bounded read batches.
+
+    Mirrors EmberProbe's compileReadBatches: overlapping items merge, nearby
+    items within 32 bytes inside readable RAM ranges merge, groups are padded
+    to 4-byte alignment when the padding stays inside a readable range, split
+    into <=1024-byte chunks and packed into batches of <=8 chunks / 1024 bytes.
+    Returns ``(batches, groups)`` where batches is a list of unit lists and
+    groups is a list of ``{"start", "end", "items"}``.
+    """
+    sorted_items = []
+    for key, address, size in items:
+        start = int(address)
+        size = int(size)
+        if start < 0 or size <= 0:
+            continue
+        sorted_items.append((start, size, key))
+    sorted_items.sort(key=lambda entry: (entry[0], entry[1]))
+    if not sorted_items:
+        return [], []
+    groups = []
+    for start, size, key in sorted_items:
+        end = start + size
+        if groups and start <= groups[-1]["end"]:
+            group = groups[-1]
+            group["end"] = max(group["end"], end)
+            group["items"].append((key, start, size))
+        else:
+            groups.append({"start": start, "end": end, "items": [(key, start, size)]})
+    ranges = list(readable_ranges or ())
+
+    def merge_small_gaps(entries):
+        merged = []
+        for entry in entries:
+            if merged:
+                previous = merged[-1]
+                gap = max(0, entry["start"] - previous["end"])
+                if (gap <= OPENOCD_MAX_READ_GAP
+                        and _range_contains_range(ranges, previous["start"], entry["end"])):
+                    previous["end"] = max(previous["end"], entry["end"])
+                    previous["items"].extend(entry["items"])
+                    continue
+            merged.append(entry)
+        return merged
+
+    if ranges:
+        groups = merge_small_gaps(groups)
+        for group in groups:
+            aligned_start = group["start"] & ~3
+            aligned_end = (group["end"] + 3) & ~3
+            if ((aligned_start != group["start"] or aligned_end != group["end"])
+                    and _range_contains_range(ranges, aligned_start, aligned_end)):
+                group["start"] = aligned_start
+                group["end"] = aligned_end
+        groups = merge_small_gaps(groups)
+    unit_specs = []
+    unit_index = 0
+    for group_index, group in enumerate(groups):
+        start = group["start"]
+        end = group["end"]
+        while start < end:
+            byte_count = min(OPENOCD_MAX_BATCH_BYTES, end - start)
+            unit_specs.append({
+                "index": unit_index,
+                "group": group_index,
+                "start": start,
+                "byte_count": byte_count,
+                "shape": openocd_transfer_shape(start, byte_count),
+            })
+            unit_index += 1
+            start += byte_count
+    batches = []
+    current_batch = []
+    current_bytes = 0
+    for unit in unit_specs:
+        if current_batch and (
+            len(current_batch) >= OPENOCD_MAX_BATCH_GROUPS
+            or current_bytes + unit["byte_count"] > OPENOCD_MAX_BATCH_BYTES
+        ):
+            batches.append(current_batch)
+            current_batch = []
+            current_bytes = 0
+        current_batch.append(unit)
+        current_bytes += unit["byte_count"]
+    if current_batch:
+        batches.append(current_batch)
+    return batches, groups
+
+
+def parse_openocd_elements(text, width_bits, force_hex=False):
+    """Parse OpenOCD memory output into unsigned elements of ``width_bits``.
+
+    Tcl ``read_memory`` returns decimal integers (with optional 0x/hex forms),
+    while legacy ``mdw/mdh/mdb`` rows are zero-padded hex tokens; ``force_hex``
+    selects the latter.
+    """
+    if not text or width_bits not in (8, 16, 32):
+        return None
+    cleaned = re.sub(r"(?m)(^|\s)(?:0x)?[0-9a-fA-F]+:", " ", str(text))
+    tokens = cleaned.strip().split()
+    if not tokens:
+        return None
+    maximum = (1 << width_bits) - 1
+    values = []
+    for token in tokens:
+        token = token.strip().rstrip(",")
+        try:
+            if token.lower().startswith("0x"):
+                value = int(token, 16)
+            elif force_hex:
+                if not re.fullmatch(r"[0-9a-fA-F]+", token):
+                    return None
+                value = int(token, 16)
+            elif re.fullmatch(r"-?\d+", token):
+                value = int(token, 10)
+                if value < 0:
+                    value += 1 << width_bits
+            elif re.fullmatch(r"[0-9a-fA-F]+", token):
+                value = int(token, 16)
+            else:
+                return None
+        except ValueError:
+            return None
+        if value < 0 or value > maximum:
+            return None
+        values.append(value)
+    return values
+
+
+def decode_openocd_read_units(units, unit_results, groups):
+    """Assemble unit byte results into ``{key: bytes|None}`` per item."""
+    group_data = []
+    for group in groups:
+        group_data.append({
+            "buffer": bytearray(group["end"] - group["start"]),
+            "received": 0,
+            "failed": False,
+        })
+    for unit in units:
+        data = unit_results.get(unit["index"])
+        info = group_data[unit["group"]]
+        if data is None or len(data) != unit["byte_count"]:
+            info["failed"] = True
+            continue
+        group = groups[unit["group"]]
+        offset = unit["start"] - group["start"]
+        info["buffer"][offset:offset + len(data)] = data
+        info["received"] += len(data)
+    results = {}
+    for group_index, group in enumerate(groups):
+        info = group_data[group_index]
+        complete = (not info["failed"]
+                    and info["received"] == group["end"] - group["start"])
+        for key, address, size in group["items"]:
+            if complete:
+                offset = address - group["start"]
+                results[key] = bytes(info["buffer"][offset:offset + size])
+            else:
+                results[key] = None
+    return results
+
+
 class ElfFlashWorker(QThread):
     """Run J-Link Commander and reconnect without blocking the Qt GUI."""
 
     finished_signal = pyqtSignal(bool, str, object)
 
-    def __init__(self, commander, jlink_dir, elf_path, flash_device, connect_device, parent=None):
+    def __init__(self, commander, jlink_dir, elf_path, flash_device, connect_device,
+                 parent=None, skip_if_same=False, connect_speed_khz=4000, serial=""):
         super().__init__(parent)
         self.commander = commander
         self.jlink_dir = jlink_dir
         self.elf_path = elf_path
         self.flash_device = flash_device
         self.connect_device = connect_device
+        self.skip_if_same = bool(skip_if_same)
+        try:
+            self.connect_speed_khz = max(1, int(connect_speed_khz or 4000))
+        except (TypeError, ValueError):
+            self.connect_speed_khz = 4000
+        serial_text = str(serial or "").strip()
+        self.serial_no = int(serial_text) if serial_text.isdigit() else None
 
     def _reconnect_without_reset(self):
         if pylink is None: return None
         dll_file = jlink_dll_path(self.jlink_dir)
         link = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
-        link.open()
+        if self.serial_no is not None:
+            link.open(serial_no=self.serial_no)
+        else:
+            link.open()
         link.set_tif(pylink.enums.JLinkInterfaces.SWD)
-        link.connect(self.connect_device, speed=4000)
+        link.connect(self.connect_device, speed=self.connect_speed_khz)
         return link
+
+    def _target_matches_image(self):
+        """Verify the flashed content over SWD before invoking JLink.exe."""
+        if pylink is None:
+            return False
+        segments = elf_flash_segments(self.elf_path)
+        if not segments:
+            return False
+        link = None
+        try:
+            dll_file = jlink_dll_path(self.jlink_dir)
+            link = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
+            if self.serial_no is not None:
+                link.open(serial_no=self.serial_no)
+            else:
+                link.open()
+            link.set_tif(pylink.enums.JLinkInterfaces.SWD)
+            link.connect(self.connect_device, speed=self.connect_speed_khz)
+            for address, data in segments:
+                for offset in range(0, len(data), 512):
+                    piece = data[offset:offset + 512]
+                    read = link.memory_read8(address + offset, len(piece))
+                    if len(read) < len(piece) or bytes(read[:len(piece)]) != piece:
+                        return False
+            return True
+        except Exception:
+            return False
+        finally:
+            if link is not None:
+                try:
+                    link.close()
+                except Exception:
+                    pass
 
     def run(self):
         script_path = ""
@@ -145,6 +553,7 @@ class ElfFlashWorker(QThread):
         success = False
         message = ""
         link = None
+        skipped = False
         try:
             if not os.path.isfile(self.commander):
                 raise FileNotFoundError(f"找不到 J-Link Commander：{self.commander}")
@@ -154,54 +563,62 @@ class ElfFlashWorker(QThread):
                 raise ValueError("J-Link 烧录设备名和连接设备名不能为空")
             if any(character in self.elf_path for character in ('"', "\r", "\n")):
                 raise ValueError("ELF / AXF 路径不能包含双引号或换行符")
-            with tempfile.NamedTemporaryFile(
-                "w", suffix=".jlink", encoding="utf-8", newline="\n", delete=False
-            ) as script:
-                script_path = script.name
-                # Reset commands are permitted only because this worker is
-                # created by an explicitly confirmed Flash button action.
-                script.write("r\n")
-                script.write(f'loadfile "{self.elf_path}"\n')
-                script.write("r\n")
-                script.write("qc\n")
-            creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-            process_env = os.environ.copy()
-            process_env["PATH"] = self.jlink_dir + os.pathsep + process_env.get("PATH", "")
-            command = [run_commander, "-device", command_device]
-            command.extend([
-                "-if", "SWD",
-                "-speed", "4000",
-                "-autoconnect", "1",
-                "-ExitOnError", "1",
-                "-CommanderScript", script_path,
-            ])
-            result = subprocess.run(
-                command,
-                cwd=self.jlink_dir,
-                env=process_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=180,
-                creationflags=creationflags,
-            )
-            output = result.stdout or ""
-            failed = result.returncode != 0 or any(
-                token in output.lower() for token in (
-                    "error:",
-                    "failed to",
-                    "cannot connect",
-                    "no valid device",
-                    "unknown to this software version",
-                    "could not find",
-                )
-            )
-            if failed:
-                message = output[-4000:] or f"JLink.exe 退出码：{result.returncode}"
-            else:
+            if self.skip_if_same and self._target_matches_image():
+                skipped = True
                 success = True
-                message = f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
+                message = (
+                    "目标内容与 ELF 一致，已跳过擦除和烧录：\n"
+                    f"{self.elf_path}\n\n固件未变化，仅复位运行。"
+                )
+            else:
+                with tempfile.NamedTemporaryFile(
+                    "w", suffix=".jlink", encoding="utf-8", newline="\n", delete=False
+                ) as script:
+                    script_path = script.name
+                    # Reset commands are permitted only because this worker is
+                    # created by an explicitly confirmed Flash button action.
+                    script.write("r\n")
+                    script.write(f'loadfile "{self.elf_path}"\n')
+                    script.write("r\n")
+                    script.write("qc\n")
+                creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+                process_env = os.environ.copy()
+                process_env["PATH"] = self.jlink_dir + os.pathsep + process_env.get("PATH", "")
+                command = [run_commander, "-device", command_device]
+                command.extend([
+                    "-if", "SWD",
+                    "-speed", str(self.connect_speed_khz),
+                    "-autoconnect", "1",
+                    "-ExitOnError", "1",
+                    "-CommanderScript", script_path,
+                ])
+                result = subprocess.run(
+                    command,
+                    cwd=self.jlink_dir,
+                    env=process_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=180,
+                    creationflags=creationflags,
+                )
+                output = result.stdout or ""
+                failed = result.returncode != 0 or any(
+                    token in output.lower() for token in (
+                        "error:",
+                        "failed to",
+                        "cannot connect",
+                        "no valid device",
+                        "unknown to this software version",
+                        "could not find",
+                    )
+                )
+                if failed:
+                    message = output[-4000:] or f"JLink.exe 退出码：{result.returncode}"
+                else:
+                    success = True
+                    message = f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
         except subprocess.TimeoutExpired:
             message = "J-Link 烧录超过 180 秒，已停止等待。"
         except Exception as exc:
@@ -214,6 +631,11 @@ class ElfFlashWorker(QThread):
                 link = self._reconnect_without_reset()
             except Exception as exc:
                 message += f"\n\n烧录后非复位重连失败：{exc}"
+            if skipped and link is not None:
+                try:
+                    link.reset()
+                except Exception as exc:
+                    message += f"\n\n复位目标失败：{exc}"
             self.finished_signal.emit(success, message, link)
 
 
@@ -222,10 +644,11 @@ class OpenOcdFlashWorker(QThread):
 
     finished_signal = pyqtSignal(bool, str, bool)
 
-    def __init__(self, config, elf_path, parent=None):
+    def __init__(self, config, elf_path, parent=None, skip_if_same=False):
         super().__init__(parent)
         self.config = config
         self.elf_path = elf_path
+        self.skip_if_same = bool(skip_if_same)
 
     def run(self):
         success = False
@@ -243,7 +666,8 @@ class OpenOcdFlashWorker(QThread):
             stop_managed_openocd(self.config)
             openocd_elf = os.path.abspath(self.elf_path).replace("\\", "/")
             command = [details["executable"], *self.config.get_openocd_args()]
-            command.extend(("-c", f'program "{openocd_elf}" verify reset exit'))
+            program_options = ("preverify " if self.skip_if_same else "") + "verify reset exit"
+            command.extend(("-c", f'program "{openocd_elf}" {program_options}'))
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             result = subprocess.run(
                 command,
@@ -270,7 +694,18 @@ class OpenOcdFlashWorker(QThread):
                 message = output[-4000:] or f"OpenOCD 退出码：{result.returncode}"
             else:
                 success = True
-                message = f"ELF / AXF 已通过 OpenOCD 烧录、校验并复位运行：\n{self.elf_path}"
+                skipped = (
+                    self.skip_if_same
+                    and "programming started" not in output_lower
+                    and "erasing" not in output_lower
+                )
+                if skipped:
+                    message = (
+                        "目标内容与 ELF 一致，已跳过擦除和烧录：\n"
+                        f"{self.elf_path}\n\n仅完成校验并复位运行。"
+                    )
+                else:
+                    message = f"ELF / AXF 已通过 OpenOCD 烧录、校验并复位运行：\n{self.elf_path}"
         except subprocess.TimeoutExpired:
             message = "OpenOCD 烧录超过 180 秒，已停止等待。"
         except Exception as exc:
@@ -329,11 +764,15 @@ class BackendReconnectWorker(QThread):
                 if pylink is None:
                     raise RuntimeError("缺少 pylink-square，无法连接 J-Link")
                 dll_file = jlink_dll_path(self.config.jlink_dll_dir)
+                serial_no, speed_khz = jlink_connection_options(self.config)
                 backend = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
                 with self.jlink_lock:
-                    backend.open()
+                    if serial_no is not None:
+                        backend.open(serial_no=serial_no)
+                    else:
+                        backend.open()
                     backend.set_tif(pylink.enums.JLinkInterfaces.SWD)
-                    backend.connect(self.config.jlink_connect_device, speed=4000)
+                    backend.connect(self.config.jlink_connect_device, speed=speed_khz)
             self.finished_signal.emit(True, "", backend)
         except Exception as exc:
             if backend:
@@ -349,7 +788,8 @@ class LowSpeedReadWorker(QThread):
 
     finished_signal = pyqtSignal(object, str)
 
-    def __init__(self, config, requests, jlink_instance=None, jlink_lock=None, parent=None):
+    def __init__(self, config, requests, jlink_instance=None, jlink_lock=None, parent=None,
+                 elf_db=None, socket_cache=None, openocd_arbiter=None):
         super().__init__(parent)
         self.config = config
         self.requests = list(requests)
@@ -357,6 +797,9 @@ class LowSpeedReadWorker(QThread):
         self.jlink_lock = jlink_lock or threading.RLock()
         self.running = True
         self.active_socket = None
+        self.elf_db = elf_db
+        self.socket_cache = socket_cache
+        self.openocd_arbiter = openocd_arbiter
 
     @staticmethod
     def _openocd_bytes(response, size):
@@ -370,35 +813,103 @@ class LowSpeedReadWorker(QThread):
             raise RuntimeError("OpenOCD 返回的内存字节不足")
         return bytes(values[:size])
 
+    @staticmethod
+    def _close_socket(sock):
+        if not sock:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _openocd_exchange(self, sock, command, plan):
+        acquired = False
+        try:
+            if self.openocd_arbiter is not None:
+                acquired = self.openocd_arbiter.acquire(should_stop=lambda: not self.running)
+                if not acquired:
+                    raise RuntimeError("读取已取消")
+            self.active_socket = sock
+            sock.sendall(command)
+            response = receive_tcl_response(sock)
+            return decode_openocd_bulk_read_response(response, plan)
+        finally:
+            if self.active_socket is sock:
+                self.active_socket = None
+            if acquired:
+                self.openocd_arbiter.release()
+
     def run(self):
         results = {}
         error = ""
         sock = None
+        keep_open = False
+        cache = self.socket_cache if isinstance(self.socket_cache, dict) else None
         try:
             if self.config.backend_mode == "OPENOCD":
-                sock = connect_openocd_tcl(self.config, timeout=0.3)
-                self.active_socket = sock
-                for key, address, size in self.requests:
-                    if not self.running:
-                        break
-                    sock.sendall(f"mdb {hex(address)} {size}\x1a".encode("utf-8"))
-                    results[key] = self._openocd_bytes(receive_tcl_response(sock), size)
+                if self.requests:
+                    command, plan = build_openocd_bulk_read_command(self.requests)
+                    cached = cache.get("socket") if cache is not None else None
+                    if cached is not None:
+                        try:
+                            results = self._openocd_exchange(cached, command, plan)
+                            sock = cached
+                            keep_open = cache is not None and self.running
+                        except Exception as exc:
+                            self._close_socket(cached)
+                            if cache is not None and cache.get("socket") is cached:
+                                cache["socket"] = None
+                            if not self.running:
+                                raise
+                            if not isinstance(exc, (OSError, ConnectionError, TimeoutError, socket.timeout)):
+                                raise
+                            sock = connect_openocd_tcl(self.config, timeout=0.3)
+                            results = self._openocd_exchange(sock, command, plan)
+                            keep_open = cache is not None and self.running
+                    else:
+                        sock = connect_openocd_tcl(self.config, timeout=0.3)
+                        results = self._openocd_exchange(sock, command, plan)
+                        keep_open = cache is not None and self.running
+                    if keep_open and sock is not None and cache is not None:
+                        cache["socket"] = sock
             else:
                 if not self.jlink:
                     raise RuntimeError("J-Link 链路未连接")
-                for key, address, size in self.requests:
-                    if not self.running:
-                        break
-                    with self.jlink_lock:
-                        results[key] = bytes(self.jlink.memory_read8(address, size))
+                if self.requests:
+                    channels = [
+                        {"ch_idx": index, "addr": int(address), "width": int(size)}
+                        for index, (_key, address, size) in enumerate(self.requests)
+                    ]
+                    blocks = build_contiguous_read_blocks(channels, max_bytes=512)
+                    try:
+                        with self.jlink_lock:
+                            raw = read_jlink_raw_blocks(self.jlink, blocks)
+                        for index, (key, address, size) in enumerate(self.requests):
+                            if index in raw:
+                                data = raw[index]
+                                results[key] = data if len(data) == int(size) else data[:int(size)]
+                    except Exception:
+                        if not self.running:
+                            raise
+                        # Keep exact behavior for boundary/alignment corner cases.
+                        results = {}
+                        for key, address, size in self.requests:
+                            if not self.running:
+                                break
+                            with self.jlink_lock:
+                                results[key] = bytes(self.jlink.memory_read8(address, size))
         except Exception as exc:
             error = str(exc)
+            keep_open = False
         finally:
-            if sock:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            if sock is not None and not keep_open:
+                self._close_socket(sock)
+                if cache is not None and cache.get("socket") is sock:
+                    cache["socket"] = None
             self.active_socket = None
             self.finished_signal.emit(results, error)
 
@@ -406,24 +917,26 @@ class LowSpeedReadWorker(QThread):
         self.running = False
         sock = self.active_socket
         if sock:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+            self._close_socket(sock)
             self.active_socket = None
         return self.wait(max(0, int(wait_ms)))
 
 
 class VariableWriteWorker(QThread):
-    """Serialize RAM writes and collapse pending slider updates by variable."""
+    """Serialize RAM writes, collapse pending values and verify read-back.
+
+    Word-aligned (4-byte multiple) writes stay non-halting: write the aligned
+    32-bit words directly and read them back.  Narrow or unaligned writes halt
+    the target, do a 32-bit read-modify-write of the covering aligned words,
+    verify while halted, then resume, so byte lanes updated by DMA/peripherals
+    are never clobbered and dropped narrow writes are detected.
+    """
 
     finished_signal = pyqtSignal(str, int, bool, str, object)
+    link_lost = pyqtSignal(str)
 
-    def __init__(self, config, jlink_instance=None, jlink_lock=None, parent=None):
+    def __init__(self, config, jlink_instance=None, jlink_lock=None, parent=None,
+                 openocd_arbiter=None):
         super().__init__(parent)
         self.config = config
         self.jlink = jlink_instance
@@ -433,6 +946,8 @@ class VariableWriteWorker(QThread):
         self._running = True
         self._sequence = 0
         self._active_socket = None
+        self._openocd_socket = None
+        self.openocd_arbiter = openocd_arbiter
 
     def update_jlink(self, instance):
         with self._condition:
@@ -450,19 +965,271 @@ class VariableWriteWorker(QThread):
     def cancel_pending(self):
         with self._condition:
             self._pending.clear()
+        if str(self.config.backend_mode).upper() == "OPENOCD":
+            self._close_openocd_sockets()
+
+    def _close_openocd_sockets(self, sock=None):
+        candidates = []
+        for candidate in (sock, self._openocd_socket, self._active_socket):
+            if candidate is not None and candidate not in candidates:
+                candidates.append(candidate)
+        self._openocd_socket = None
+        self._active_socket = None
+        for candidate in candidates:
+            try:
+                candidate.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                candidate.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _openocd_check(response):
+        text = str(response or "")
+        upper = text.upper()
+        if ("ERROR" in upper or "INVALID COMMAND" in upper
+                or "UNKNOWN COMMAND" in upper or "FAILED" in upper):
+            raise VariableWriteError(text.strip()[:240] or "OpenOCD 命令执行失败")
+
+    def _openocd_send(self, sock, command):
+        payload = command.encode("utf-8") if isinstance(command, str) else bytes(command)
+        if not payload.endswith(b"\x1a"):
+            payload += b"\x1a"
+        try:
+            self._active_socket = sock
+            sock.sendall(payload)
+            response = receive_tcl_response(sock)
+        except Exception as exc:
+            self._close_openocd_sockets(sock)
+            if isinstance(exc, (OSError, ConnectionError, TimeoutError, socket.timeout)):
+                raise VariableWriteConnectionError(str(exc) or "OpenOCD 连接中断") from exc
+            raise VariableWriteError(str(exc)) from exc
+        finally:
+            if self._active_socket is sock:
+                self._active_socket = None
+        return response or ""
+
+    def _openocd_command(self, sock, command):
+        response = self._openocd_send(sock, command)
+        self._openocd_check(response)
+        return response
+
+    def _openocd_read_words(self, sock, address, count):
+        count = int(count)
+        command = f"mdw {hex(int(address))}" + (f" {count}" if count > 1 else "")
+        response = self._openocd_command(sock, command)
+        tokens = []
+        for line in response.splitlines():
+            if ":" not in line:
+                continue
+            for token in line.split(":", 1)[1].split():
+                try:
+                    tokens.append(int(token, 16))
+                except ValueError as exc:
+                    raise VariableWriteError("OpenOCD 回读数据格式无效") from exc
+        if len(tokens) < count:
+            raise VariableWriteError("OpenOCD 回读返回数据不足")
+        return tokens[:count]
+
+    def _openocd_write_words(self, sock, address, words):
+        for index, word in enumerate(words):
+            self._openocd_command(
+                sock, f"mww {hex(int(address) + index * 4)} 0x{int(word) & 0xffffffff:08x}"
+            )
+
+    def _openocd_write_fast(self, sock, address, data):
+        words = [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+        self._openocd_write_words(sock, address, words)
+        readback_words = self._openocd_read_words(sock, address, len(words))
+        readback = b"".join(
+            int(word & 0xffffffff).to_bytes(4, "little") for word in readback_words
+        )[:len(data)]
+        if readback != bytes(data):
+            raise VariableWriteError(
+                f"回读校验不一致：写入 {bytes(data).hex()}，回读 {readback.hex()}"
+                "（目标可能正在改写该变量）"
+            )
+
+    def _openocd_write_safe(self, sock, address, data):
+        aligned_start = int(address) & ~3
+        aligned_end = (int(address) + len(data) + 3) & ~3
+        word_count = (aligned_end - aligned_start) // 4
+        try:
+            state = self._openocd_command(sock, "[target current] curstate").strip().lower()
+        except VariableWriteConnectionError:
+            raise
+        except VariableWriteError:
+            state = ""
+        halted_by_us = "halted" not in state
+        if halted_by_us:
+            self._openocd_command(sock, "halt")
+        primary_error = None
+        try:
+            original_words = self._openocd_read_words(sock, aligned_start, word_count)
+            buffer = bytearray()
+            for word in original_words:
+                buffer.extend(int(word & 0xffffffff).to_bytes(4, "little"))
+            offset = int(address) - aligned_start
+            buffer[offset:offset + len(data)] = bytes(data)
+            new_words = [
+                int.from_bytes(buffer[i * 4:i * 4 + 4], "little")
+                for i in range(word_count)
+            ]
+            self._openocd_write_words(sock, aligned_start, new_words)
+            verify_words = self._openocd_read_words(sock, aligned_start, word_count)
+            verify_bytes = b"".join(
+                int(word & 0xffffffff).to_bytes(4, "little") for word in verify_words
+            )
+            if verify_bytes[offset:offset + len(data)] != bytes(data):
+                raise VariableWriteError(
+                    f"回读校验不一致：写入 {bytes(data).hex()}，"
+                    f"回读 {verify_bytes[offset:offset + len(data)].hex()}"
+                )
+        except Exception as exc:
+            primary_error = exc
+        if halted_by_us:
+            try:
+                self._openocd_command(sock, "resume")
+            except Exception as exc:
+                if isinstance(exc, VariableWriteConnectionError):
+                    primary_error = exc
+                elif primary_error is None:
+                    primary_error = exc
+                else:
+                    primary_error = VariableWriteError(
+                        f"{primary_error}；恢复目标运行失败：{exc}"
+                    )
+        if primary_error is not None:
+            raise primary_error
 
     def _write_openocd(self, address, data):
-        sock = connect_openocd_tcl(self.config, timeout=0.5)
-        self._active_socket = sock
+        sock = self._openocd_socket
+        if sock is None:
+            try:
+                sock = connect_openocd_tcl(self.config, timeout=0.5)
+                sock.settimeout(1.5)
+            except Exception as exc:
+                raise VariableWriteConnectionError(
+                    str(exc) or "OpenOCD TCL 连接失败"
+                ) from exc
+            self._openocd_socket = sock
+        acquired = False
         try:
-            for offset, value in enumerate(data):
-                sock.sendall(f"mwb {hex(address + offset)} {value}\x1a".encode("utf-8"))
-                response = receive_tcl_response(sock)
-                if "ERROR" in response.upper():
-                    raise RuntimeError(response or "OpenOCD 内存写入失败")
+            if self.openocd_arbiter is not None:
+                acquired = self.openocd_arbiter.acquire(should_stop=lambda: not self._running)
+                if not acquired:
+                    raise VariableWriteError("写入已取消")
+            if _is_word_aligned_write(address, data):
+                self._openocd_write_fast(sock, address, data)
+            else:
+                self._openocd_write_safe(sock, address, data)
+        except VariableWriteConnectionError:
+            self._close_openocd_sockets(sock)
+            raise
+        except VariableWriteError:
+            raise
+        except Exception as exc:
+            self._close_openocd_sockets(sock)
+            raise VariableWriteConnectionError(str(exc)) from exc
         finally:
-            self._active_socket = None
-            sock.close()
+            if acquired and self.openocd_arbiter is not None:
+                self.openocd_arbiter.release()
+
+    @staticmethod
+    def _jlink_read_aligned(link, address, size):
+        word_count = max(1, int(size) // 4)
+        words = link.memory_read32(int(address), word_count)
+        if not words or len(words) < word_count:
+            raise VariableWriteError("J-Link 回读返回数据不足")
+        return b"".join(
+            int(word & 0xffffffff).to_bytes(4, "little") for word in words[:word_count]
+        )
+
+    def _jlink_write_fast(self, link, address, data):
+        words = [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+        if hasattr(link, "memory_write32"):
+            link.memory_write32(int(address), words)
+        else:
+            write_jlink_bytes(link, int(address), data)
+        readback = self._jlink_read_aligned(link, address, len(data))[:len(data)]
+        if readback != bytes(data):
+            raise VariableWriteError(
+                f"回读校验不一致：写入 {bytes(data).hex()}，回读 {readback.hex()}"
+                "（目标可能正在改写该变量）"
+            )
+
+    def _jlink_write_safe(self, link, address, data):
+        aligned_start = int(address) & ~3
+        aligned_end = (int(address) + len(data) + 3) & ~3
+        size = aligned_end - aligned_start
+        was_halted = False
+        if hasattr(link, "halted"):
+            try:
+                was_halted = bool(link.halted())
+            except Exception:
+                was_halted = False
+        halted_by_us = False
+        if not was_halted:
+            if not hasattr(link, "halt"):
+                raise VariableWriteError(
+                    "当前 J-Link 库不支持暂停目标，无法安全写入非 32 位对齐变量"
+                )
+            link.halt()
+            halted_by_us = True
+        primary_error = None
+        try:
+            if not hasattr(link, "memory_write32"):
+                raise VariableWriteError("当前 J-Link 库不支持 32 位读改写写入")
+            original = self._jlink_read_aligned(link, aligned_start, size)
+            offset = int(address) - aligned_start
+            buffer = bytearray(original)
+            buffer[offset:offset + len(data)] = bytes(data)
+            words = [
+                int.from_bytes(buffer[i * 4:i * 4 + 4], "little")
+                for i in range(size // 4)
+            ]
+            link.memory_write32(aligned_start, words)
+            verify = self._jlink_read_aligned(link, aligned_start, size)
+            if verify[offset:offset + len(data)] != bytes(data):
+                raise VariableWriteError(
+                    f"回读校验不一致：写入 {bytes(data).hex()}，"
+                    f"回读 {verify[offset:offset + len(data)].hex()}"
+                )
+        except Exception as exc:
+            primary_error = exc
+        if halted_by_us:
+            try:
+                if hasattr(link, "restart"):
+                    link.restart()
+                else:
+                    raise VariableWriteError("当前 J-Link 库不支持恢复目标运行")
+            except Exception as exc:
+                if not isinstance(exc, VariableWriteError):
+                    primary_error = VariableWriteConnectionError(
+                        f"写入后恢复目标运行失败：{exc}"
+                    )
+                elif primary_error is None:
+                    primary_error = exc
+                else:
+                    primary_error = VariableWriteError(
+                        f"{primary_error}；恢复目标运行失败：{exc}"
+                    )
+        if primary_error is not None:
+            raise primary_error
+
+    def _write_jlink(self, link, address, data):
+        try:
+            with self.jlink_lock:
+                if _is_word_aligned_write(address, data):
+                    self._jlink_write_fast(link, address, data)
+                else:
+                    self._jlink_write_safe(link, address, data)
+        except VariableWriteError:
+            raise
+        except Exception as exc:
+            raise VariableWriteConnectionError(str(exc) or "J-Link 写入失败") from exc
 
     def run(self):
         while True:
@@ -479,28 +1246,24 @@ class VariableWriteWorker(QThread):
                 else:
                     link = self.jlink
                     if link is None:
-                        raise RuntimeError("J-Link 链路未连接")
-                    with self.jlink_lock:
-                        link.memory_write8(address, list(data))
+                        raise VariableWriteConnectionError("J-Link 链路未连接")
+                    self._write_jlink(link, address, data)
                 self.finished_signal.emit(key, sequence, True, "", value)
+            except VariableWriteError as exc:
+                self.finished_signal.emit(key, sequence, False, str(exc), value)
+                if isinstance(exc, VariableWriteConnectionError) and self._running:
+                    self.link_lost.emit(str(exc))
             except Exception as exc:
                 self.finished_signal.emit(key, sequence, False, str(exc), value)
+                if self._running:
+                    self.link_lost.emit(str(exc))
 
     def stop(self, wait_ms=300):
         with self._condition:
             self._running = False
             self._pending.clear()
             self._condition.notify_all()
-        sock = self._active_socket
-        if sock:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+        self._close_openocd_sockets()
         return self.wait(max(0, int(wait_ms)))
 
 
@@ -615,22 +1378,297 @@ class HistoryClearWorker(QThread):
         self.finished_signal.emit(int(removed), str(error))
 
 
+class HistoryQueryWorker(QThread):
+    """Read a historical time range from SQLite and reduce it off the GUI thread."""
+
+    result_ready = pyqtSignal(int, object, str)
+
+    def __init__(self, db_path, profile_id, session_id, variables, start_ms, end_ms,
+                 max_points=4096, request_id=0):
+        super().__init__()
+        self.db_path = db_path
+        self.profile_id = int(profile_id)
+        self.session_id = session_id
+        self.variables = list(variables)
+        self.start_ms = float(start_ms)
+        self.end_ms = float(end_ms)
+        self.max_points = int(max_points)
+        self.request_id = int(request_id)
+
+    def run(self):
+        data = {}
+        error = ""
+        connection = None
+        try:
+            connection = sqlite3.connect(self.db_path, timeout=2.0)
+            cursor = connection.cursor()
+            for path in self.variables:
+                rows = cursor.execute(
+                    "SELECT time_ms, value FROM sample_history "
+                    "WHERE profile_id=? AND session_id=? AND variable=? "
+                    "AND time_ms>=? AND time_ms<=? ORDER BY time_ms",
+                    (self.profile_id, self.session_id, path,
+                     self.start_ms, self.end_ms),
+                ).fetchall()
+                if not rows:
+                    continue
+                times = [row[0] for row in rows]
+                values = [row[1] for row in rows]
+                envelope = sample_envelope(times, values, self.max_points)
+                if envelope is not None:
+                    data[path] = envelope
+        except Exception as exc:  # noqa: BLE001 - reported back to the GUI
+            error = str(exc)
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+        self.result_ready.emit(self.request_id, data, error)
+
+
 class HighSpeedSamplingWorker(QThread):
     data_received = pyqtSignal(list)
+    table_signal = pyqtSignal(dict, object)
     link_lost = pyqtSignal(str)
+    warning_signal = pyqtSignal(str)
+    rate_signal = pyqtSignal(float)
+    pacing_signal = pyqtSignal(float, float)
 
-    def __init__(self, config, active_channels, sample_delay, jlink_instance=None, elf_db=None, jlink_lock=None):
+    def __init__(self, config, active_channels, sample_delay, jlink_instance=None, elf_db=None,
+                 jlink_lock=None, openocd_arbiter=None):
         super().__init__()
         self.config = config
-        self.channels = active_channels 
+        self.channels = active_channels
         self.sample_delay = sample_delay
         self.jlink = jlink_instance
         self.jlink_lock = jlink_lock or threading.RLock()
         self.elf_db = elf_db
+        self.openocd_arbiter = openocd_arbiter
         self.running = True
-        self.is_link_alive = False  
+        self.is_link_alive = False
         self.active_socket = None
         self._link_loss_reported = False
+        self._readable_ranges = []
+        # EmberProbe-style host flow control: keep at most one batch in flight
+        # and merge flushes into a bounded pending queue while the GUI is busy.
+        self._batch_lock = threading.Lock()
+        self._batch_in_flight = False
+        self._pending_batch = []
+        self._max_pending_packets = 60000
+        # Adaptive pacing: keep the probe duty cycle bounded so a target rate
+        # the probe cannot sustain backs off instead of hammering continuously.
+        self._target_interval = max(0.0, float(sample_delay or 0.0))
+        self._effective_interval = self._target_interval
+        self._recent_durations = deque(maxlen=32)
+        self._consecutive_successes = 0
+        self._last_backoff_at = 0.0
+        self._pacing_warmup = True
+        # Multi-rate table consumer (visible watch rows, ~20 Hz by default).
+        self._table_lock = threading.Lock()
+        self._table_requests = []
+        self._table_interval = 0.05
+        self._table_version = 0
+        self._table_cursor = 0
+        self._cycle_skipped_keys = set()
+        self._cycle_deadline_hit = False
+        # OpenOCD read strategy: native read_memory command, batched join,
+        # optional emberprobe_read_scatter, with legacy mdw/mdh/mdb fallback.
+        self._openocd_read_cmd = "ocd_read_memory"
+        self._openocd_batch_unsupported = False
+        self._openocd_scatter = False
+        self._openocd_scatter_checked = False
+        self._openocd_scatter_rechecked = False
+        self._openocd_scatter_failures = 0
+        self._plan_cache = {}
+        self._consecutive_read_errors = 0
+        self._last_warning_text = ""
+        self._last_warning_at = 0.0
+
+    def _emit_or_buffer(self, batch):
+        if not self.running or not batch:
+            return
+        with self._batch_lock:
+            self._pending_batch.extend(batch)
+            if self._batch_in_flight:
+                overflow = len(self._pending_batch) - self._max_pending_packets
+                if overflow > 0:
+                    del self._pending_batch[:overflow]
+                return
+            self._batch_in_flight = True
+            payload = self._pending_batch
+            self._pending_batch = []
+        self.data_received.emit(payload)
+
+    def ack_batch(self):
+        """Release the in-flight batch after the GUI thread consumed it."""
+        with self._batch_lock:
+            self._batch_in_flight = False
+
+    def set_table_requests(self, requests, interval=0.05):
+        """Publish the currently visible watch-table scalar reads."""
+        cleaned = []
+        seen = set()
+        for key, address, size in requests or ():
+            try:
+                address = int(address)
+                size = int(size)
+            except (TypeError, ValueError):
+                continue
+            if address < 0 or size <= 0 or size > 8 or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append((key, address, size))
+            if len(cleaned) >= SAMPLING_MAX_TABLE_REQUESTS:
+                break
+        try:
+            interval = max(0.02, float(interval or 0.05))
+        except (TypeError, ValueError):
+            interval = 0.05
+        with self._table_lock:
+            if cleaned != self._table_requests:
+                self._table_requests = cleaned
+                self._table_version += 1
+                self._table_cursor = 0
+                self._plan_cache.clear()
+            self._table_interval = interval
+
+    def _snapshot_table_requests(self):
+        with self._table_lock:
+            return list(self._table_requests), self._table_interval, self._table_version
+
+    def _openocd_plan_cost(self, items):
+        batches, _groups = self._plan_for(items, self._readable_ranges)
+        bytes_total = 0
+        commands = 0
+        for batch in batches:
+            for unit in batch:
+                bytes_total += int(unit["byte_count"])
+                commands += 1
+        return bytes_total, commands
+
+    def _jlink_blocks_for(self, items):
+        channels = [
+            {"ch_idx": index, "addr": address, "width": size}
+            for index, (_key, address, size) in enumerate(items)
+        ]
+        return build_contiguous_read_blocks(
+            channels,
+            max_bytes=512,
+            max_gap=16 if self._readable_ranges else 0,
+            allowed_ranges=self._readable_ranges,
+        )
+
+    def _jlink_plan_cost(self, items):
+        budget_bytes = 0
+        blocks = self._jlink_blocks_for(items)
+        for block_start, block_size, _members in blocks:
+            aligned_start = int(block_start) & ~3
+            aligned_end = (int(block_start) + int(block_size) + 3) & ~3
+            budget_bytes += max(0, aligned_end - aligned_start)
+        return budget_bytes, len(blocks)
+
+    def _plan_cost(self, openocd_mode, items):
+        if not items:
+            return 0, 0
+        if openocd_mode:
+            return self._openocd_plan_cost(items)
+        return self._jlink_plan_cost(items)
+
+    def _select_table_requests(self, openocd_mode, wave_items, requests):
+        """Pick a fair table slice that fits the remaining cycle budget."""
+        count = len(requests)
+        if count == 0:
+            return [], 0
+        cursor = int(getattr(self, "_table_cursor", 0)) % count
+        ordered = list(requests[cursor:]) + list(requests[:cursor])
+
+        def as_items(entries):
+            return wave_items + [
+                (("t", key), address, size) for key, address, size in entries
+            ]
+
+        all_cost = self._plan_cost(openocd_mode, as_items(ordered))
+        if (all_cost[0] <= SAMPLING_CYCLE_MAX_BYTES
+                and all_cost[1] <= SAMPLING_CYCLE_MAX_COMMANDS):
+            return ordered, 0
+
+        def fits(prefix_count):
+            items = wave_items if prefix_count <= 0 else as_items(ordered[:prefix_count])
+            cost = self._plan_cost(openocd_mode, items)
+            return (cost[0] <= SAMPLING_CYCLE_MAX_BYTES
+                    and cost[1] <= SAMPLING_CYCLE_MAX_COMMANDS)
+
+        low, high, best = 0, count, 0
+        while low <= high:
+            middle = (low + high) // 2
+            if fits(middle):
+                best = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        if best <= 0:
+            return [], cursor
+        next_cursor = (cursor + best) % count
+        if best == count:
+            next_cursor = 0
+        return ordered[:best], next_cursor
+
+    def _cycle_deadline_seconds(self):
+        effective = max(
+            0.001,
+            self._target_interval,
+            self._effective_interval,
+        )
+        return max(0.02, min(0.25, effective * 8.0))
+
+    def _record_cycle(self, duration_s, now_mono):
+        """Adapt the effective sample period to the measured read cost."""
+        if self._target_interval <= 0.0:
+            return
+        self._recent_durations.append(max(0.0, float(duration_s)))
+        self._consecutive_successes += 1
+        count = len(self._recent_durations)
+        if count < 4:
+            return
+        average = sum(self._recent_durations) / count
+        target = self._target_interval
+        effective = self._effective_interval
+        threshold = 0.85
+        if self._pacing_warmup:
+            required = math.ceil(average / threshold * 1000.0) / 1000.0
+            self._effective_interval = min(10.0, max(target, effective, required))
+            self._pacing_warmup = False
+            self._consecutive_successes = 0
+            return
+        if average > effective * threshold:
+            required = math.ceil(average / threshold * 1000.0) / 1000.0
+            next_interval = min(
+                10.0,
+                max(effective + 0.005, required, round(effective * 1.25, 3)),
+            )
+            if next_interval > effective:
+                self._effective_interval = next_interval
+                self._consecutive_successes = 0
+                self._last_backoff_at = now_mono
+        elif (self._consecutive_successes >= 32
+              and now_mono - self._last_backoff_at >= 2.0
+              and effective > target):
+            step = max(target, round(effective * 0.85, 3))
+            if average <= step * threshold:
+                self._effective_interval = step
+                self._consecutive_successes = 0
+
+    def _report_warning(self, message):
+        if not self.running or not message:
+            return
+        now = time.monotonic()
+        if message == self._last_warning_text and now - self._last_warning_at < 2.0:
+            return
+        self._last_warning_text = message
+        self._last_warning_at = now
+        self.warning_signal.emit(message)
 
     def _report_link_lost(self, error):
         if self._link_loss_reported or not self.running:
@@ -639,134 +1677,498 @@ class HighSpeedSamplingWorker(QThread):
         message = str(error or "调试后端通信中断")
         self.link_lost.emit(message)
 
+    # ---- OpenOCD read plan -------------------------------------------------
+    def _plan_for(self, items, readable_ranges):
+        key = (tuple(items), tuple(readable_ranges or ()))
+        plan = self._plan_cache.get(key)
+        if plan is not None:
+            return plan
+        plan = compile_openocd_read_batches(items, readable_ranges)
+        if len(self._plan_cache) >= 32:
+            self._plan_cache.clear()
+        self._plan_cache[key] = plan
+        return plan
+
+    def _openocd_request(self, sock, command):
+        payload = command if isinstance(command, bytes) else str(command).encode("utf-8")
+        if not payload.endswith(b"\x1a"):
+            payload += b"\x1a"
+        sock.sendall(payload)
+        return receive_tcl_response(sock)
+
+    def _probe_openocd_scatter(self, sock):
+        response = self._openocd_request(sock, "emberprobe_read_scatter version")
+        if str(response or "").strip() == "1":
+            self._openocd_scatter = True
+        self._openocd_scatter_checked = True
+
+    def _openocd_connect(self):
+        sock = connect_openocd_tcl(self.config, timeout=0.3)
+        sock.settimeout(0.5)
+        self.active_socket = sock
+        self.is_link_alive = True
+        self._openocd_scatter = False
+        self._openocd_scatter_checked = False
+        self._openocd_scatter_rechecked = False
+        self._openocd_scatter_failures = 0
+        self._openocd_batch_unsupported = False
+        self._openocd_read_cmd = "ocd_read_memory"
+        self._plan_cache.clear()
+        try:
+            self._probe_openocd_scatter(sock)
+        except Exception:
+            self._openocd_close(sock)
+            raise
+        return sock
+
+    def _openocd_close(self, sock):
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if self.active_socket is sock:
+            self.active_socket = None
+        self.is_link_alive = False
+
+    def _openocd_switch_read_cmd(self):
+        if self._openocd_read_cmd == "ocd_read_memory":
+            self._openocd_read_cmd = "read_memory"
+            return True
+        if self._openocd_read_cmd == "read_memory":
+            self._openocd_read_cmd = "legacy"
+            return True
+        return False
+
+    def _openocd_read_legacy_unit(self, sock, unit):
+        bits, elem_bytes, count = unit["shape"]
+        command = {32: "mdw", 16: "mdh", 8: "mdb"}[bits]
+        command += f" {hex(unit['start'])}"
+        if count > 1:
+            command += f" {count}"
+        response = self._openocd_request(sock, command)
+        values = parse_openocd_elements(response, bits, force_hex=True)
+        if values is None or len(values) < count:
+            return None
+        mask = (1 << bits) - 1
+        return b"".join(
+            int(value & mask).to_bytes(elem_bytes, "little") for value in values[:count]
+        )
+
+    def _openocd_decode_native(self, response, unit):
+        bits, elem_bytes, count = unit["shape"]
+        values = parse_openocd_elements(response, bits)
+        if values is None or len(values) != count:
+            return None
+        mask = (1 << bits) - 1
+        return b"".join(
+            int(value & mask).to_bytes(elem_bytes, "little") for value in values[:count]
+        )
+
+    def _openocd_read_scatter_chunk(self, sock, units):
+        segments = " ".join(
+            f"{{0x{unit['start']:x} {unit['shape'][0]} {unit['shape'][2]}}}" for unit in units
+        )
+        response = self._openocd_request(sock, f"emberprobe_read_scatter {segments}")
+        text = str(response or "").replace("\r", "")
+        lower = text.lower()
+        if ("invalid command" in lower or "unknown command" in lower
+                or "unsupported" in lower or "error" in lower or "failed" in lower):
+            self._openocd_scatter_failures += 1
+            if "unsupported" in lower or self._openocd_scatter_failures >= 3:
+                self._openocd_scatter = False
+            return None
+        lines = [line.strip() for line in text.split("\n") if line.strip()]
+        if len(lines) != len(units):
+            self._openocd_scatter_failures += 1
+            if self._openocd_scatter_failures >= 3:
+                self._openocd_scatter = False
+            return None
+        results = {}
+        for unit, line in zip(units, lines):
+            if (len(line) != unit["byte_count"] * 2
+                    or not re.fullmatch(r"[0-9a-fA-F]+", line)):
+                self._openocd_scatter_failures += 1
+                if self._openocd_scatter_failures >= 3:
+                    self._openocd_scatter = False
+                return None
+            results[unit["index"]] = bytes.fromhex(line)
+        self._openocd_scatter_failures = 0
+        return results
+
+    def _openocd_read_all(self, sock, items, readable_ranges, deadline=None):
+        batches, groups = self._plan_for(items, readable_ranges)
+        self._cycle_deadline_hit = False
+        self._cycle_skipped_keys = set()
+        if not groups:
+            return {}
+        units = [unit for batch in batches for unit in batch]
+
+        def expired():
+            return deadline is not None and time.perf_counter() >= deadline
+
+        def mark_unattempted(attempted):
+            skipped_groups = set()
+            for unit in units:
+                if unit["index"] not in attempted:
+                    skipped_groups.add(unit["group"])
+            for group_index in skipped_groups:
+                for key, _address, _size in groups[group_index]["items"]:
+                    self._cycle_skipped_keys.add(key)
+
+        for _attempt in range(4):
+            if self._openocd_scatter:
+                scatter_results = {}
+                attempted = set()
+                ok = True
+                offset_index = 0
+                while offset_index < len(units):
+                    if expired():
+                        self._cycle_deadline_hit = True
+                        ok = False
+                        mark_unattempted(attempted)
+                        break
+                    chunk = []
+                    bytes_total = 0
+                    while (offset_index < len(units)
+                           and len(chunk) < OPENOCD_SCATTER_MAX_SEGMENTS
+                           and (not chunk or bytes_total + units[offset_index]["byte_count"]
+                                <= OPENOCD_SCATTER_MAX_BYTES)):
+                        unit = units[offset_index]
+                        chunk.append(unit)
+                        bytes_total += unit["byte_count"]
+                        offset_index += 1
+                    for unit in chunk:
+                        attempted.add(unit["index"])
+                    chunk_result = self._openocd_read_scatter_chunk(sock, chunk)
+                    if chunk_result is None:
+                        ok = False
+                        break
+                    scatter_results.update(chunk_result)
+                if ok:
+                    return decode_openocd_read_units(units, scatter_results, groups)
+                if self._cycle_deadline_hit:
+                    return decode_openocd_read_units(units, scatter_results, groups)
+            unit_results = {}
+            fallback_needed = False
+            attempted = set()
+            if self._openocd_read_cmd == "legacy":
+                for unit in units:
+                    if expired():
+                        self._cycle_deadline_hit = True
+                        mark_unattempted(attempted)
+                        break
+                    attempted.add(unit["index"])
+                    unit_results[unit["index"]] = self._openocd_read_legacy_unit(sock, unit)
+                return decode_openocd_read_units(units, unit_results, groups)
+            for batch in batches:
+                if fallback_needed:
+                    break
+                if expired():
+                    self._cycle_deadline_hit = True
+                    mark_unattempted(attempted)
+                    break
+                if len(batch) == 1 or self._openocd_batch_unsupported:
+                    for unit in batch:
+                        if expired():
+                            self._cycle_deadline_hit = True
+                            mark_unattempted(attempted)
+                            break
+                        attempted.add(unit["index"])
+                        response = self._openocd_request(
+                            sock,
+                            f"{self._openocd_read_cmd} 0x{unit['start']:x} "
+                            f"{unit['shape'][0]} {unit['shape'][2]}",
+                        )
+                        lower = str(response or "").lower()
+                        if "invalid command name" in lower or "unknown command" in lower:
+                            fallback_needed = True
+                            self._openocd_switch_read_cmd()
+                            break
+                        unit_results[unit["index"]] = self._openocd_decode_native(
+                            response, unit
+                        )
+                    if self._cycle_deadline_hit:
+                        break
+                    continue
+                for unit in batch:
+                    attempted.add(unit["index"])
+                calls = " ".join(
+                    f"[{self._openocd_read_cmd} 0x{unit['start']:x} "
+                    f"{unit['shape'][0]} {unit['shape'][2]}]"
+                    for unit in batch
+                )
+                response = self._openocd_request(sock, f'join [list {calls}] "\\n"')
+                text = str(response or "").replace("\r", "")
+                lower = text.lower()
+                if "invalid command name" in lower or "unknown command" in lower:
+                    if "join" in lower or "list" in lower:
+                        self._openocd_batch_unsupported = True
+                        fallback_needed = True
+                        continue
+                    fallback_needed = True
+                    self._openocd_switch_read_cmd()
+                    continue
+                lines = text.split("\n")
+                while lines and lines[-1] == "":
+                    lines.pop()
+                if len(lines) != len(batch):
+                    self._openocd_batch_unsupported = True
+                    fallback_needed = True
+                    continue
+                for unit, line in zip(batch, lines):
+                    unit_results[unit["index"]] = self._openocd_decode_native(line, unit)
+            if fallback_needed:
+                if self._cycle_deadline_hit:
+                    return decode_openocd_read_units(units, {}, groups)
+                continue
+            return decode_openocd_read_units(units, unit_results, groups)
+        return decode_openocd_read_units(units, {}, groups)
+
+    def _jlink_read_all(self, link, items, deadline=None):
+        blocks = self._jlink_blocks_for(items)
+        self._cycle_deadline_hit = False
+        self._cycle_skipped_keys = set()
+        raw = {}
+        for block_start, block_size, members in blocks:
+            if deadline is not None and time.perf_counter() >= deadline:
+                self._cycle_deadline_hit = True
+                for channel in members:
+                    index = int(channel["ch_idx"])
+                    if 0 <= index < len(items):
+                        self._cycle_skipped_keys.add(items[index][0])
+                continue
+            aligned_start = int(block_start) & ~3
+            aligned_end = (int(block_start) + int(block_size) + 3) & ~3
+            word_count = (aligned_end - aligned_start) // 4
+            words = link.memory_read32(aligned_start, word_count)
+            if not words or len(words) < word_count:
+                raise RuntimeError("J-Link contiguous read returned too few words")
+            block = b"".join(
+                int(word & 0xFFFFFFFF).to_bytes(4, "little")
+                for word in words[:word_count]
+            )
+            for channel in members:
+                offset = int(channel["addr"]) - aligned_start
+                width = int(channel["width"])
+                raw[channel["ch_idx"]] = block[offset:offset + width]
+        results = {}
+        for index, (key, _address, size) in enumerate(items):
+            data = raw.get(index)
+            results[key] = data if data is not None and len(data) == size else None
+        return results
+
     def run(self):
-        s = None
+        openocd_mode = self.config.backend_mode == "OPENOCD"
         parsed_channels = []
         for ch_idx, (addr_hex, v_type, path) in self.channels.items():
             addr_int = int(addr_hex, 16)
             info = None
             if self.elf_db and not path.startswith(("0x", "0X")):
-                try: info = self.elf_db.resolve(path)[1]
-                except Exception: pass
+                try:
+                    info = self.elf_db.resolve(path)[1]
+                except Exception:
+                    pass
             inferred_width, inferred_float, inferred_signed = infer_scalar_from_type_name(v_type)
             width = scalar_size(info) if info else inferred_width
             if width not in (1, 2, 4, 8):
                 width = inferred_width
             encoding = int(info.get("encoding", 0) or 0) if info else 0
             parsed_channels.append({
-                'ch_idx': ch_idx, 'addr': addr_int, 'width': width, 
-                'is_float': encoding == 0x04 if info else inferred_float,
-                'is_signed': encoding in (0x05, 0x06) if info else inferred_signed,
-                'byte_read': (width == 2 and addr_int % 2 != 0) or (width >= 4 and addr_int % 4 != 0),
+                "ch_idx": ch_idx,
+                "addr": addr_int,
+                "width": width,
+                "is_float": encoding == 0x04 if info else inferred_float,
+                "is_signed": encoding in (0x05, 0x06) if info else inferred_signed,
+                "byte_read": (width == 2 and addr_int % 2 != 0) or (width >= 4 and addr_int % 4 != 0),
             })
-        read_blocks = build_contiguous_read_blocks(parsed_channels)
-
-        if self.config.backend_mode == "OPENOCD":
-            if not parsed_channels:
-                use_block_read = False
-                merged_cmd_bytes = b""
-            else:
-                addrs = [c['addr'] for c in parsed_channels]
-                block_start = min(addrs) & ~0x3
-                block_end = (max(c['addr'] + c['width'] for c in parsed_channels) + 3) & ~0x3
-                word_count = (block_end - block_start) // 4
-                use_block_read = (
-                    (block_end - block_start) <= 128
-                    and len(parsed_channels) > 1
-                    and len(read_blocks) == 1
-                    and block_start == min(addrs)
-                    and block_end == max(c['addr'] + c['width'] for c in parsed_channels)
-                    and all(c['width'] <= 4 and not c['byte_read'] for c in parsed_channels)
-                )
-                def read_command(channel):
-                    width = channel['width']
-                    if channel['byte_read']: return f"mdb {hex(channel['addr'])} {width}"
-                    if width == 1: return f"mdb {hex(channel['addr'])}"
-                    if width == 2: return f"mdh {hex(channel['addr'])}"
-                    if width == 4: return f"mdw {hex(channel['addr'])}"
-                    return f"mdb {hex(channel['addr'])} {width}"
-                merged_cmd = f"mdw {hex(block_start)} {word_count}\x1a" if use_block_read else " ; ".join(read_command(c) for c in parsed_channels) + "\x1a"
-                merged_cmd_bytes = merged_cmd.encode('utf-8')
-
-            def connect_openocd():
-                return connect_openocd_tcl(self.config, timeout=0.3)
-
+        self._readable_ranges = list(
+            getattr(self.elf_db, "readable_ranges", None) or ()
+        ) if self.elf_db is not None else []
+        wave_items = [
+            (("w", channel["ch_idx"]), channel["addr"], channel["width"])
+            for channel in parsed_channels
+        ]
+        wave_active = bool(wave_items)
+        s = None
+        if openocd_mode:
             try:
-                s = connect_openocd()
-                self.active_socket = s
-                self.is_link_alive = True
+                s = self._openocd_connect()
             except Exception as exc:
                 self.is_link_alive = False
                 self._report_link_lost(exc)
                 return
+        elif self.jlink is None:
+            self.is_link_alive = False
+            self._report_link_lost("J-Link 调试连接已断开")
+            return
 
         local_batch = []
         last_flush_time = time.time()
-
-        while self.running:
-            t_now = time.time()
-            packet = {}
-            if self.config.backend_mode == "OPENOCD":
-                if not merged_cmd_bytes:
-                    time.sleep(0.04)
-                    continue
-                if not self.is_link_alive:
-                    self._report_link_lost("OpenOCD 调试连接已断开")
-                    break
-                try:
-                    s.sendall(merged_cmd_bytes)
-                    res = receive_tcl_response(s)
-                    packet = decode_openocd_memory_response(
-                        res,
-                        parsed_channels,
-                        block_start if use_block_read else None,
-                        word_count if use_block_read else None,
+        waiter = _DeadlineWaiter()
+        rate_window_start = time.perf_counter()
+        rate_rounds = 0
+        next_table_due = time.perf_counter()
+        try:
+            while self.running:
+                cycle_start = time.perf_counter()
+                t_now = time.time()
+                table_requests, table_interval, _table_version = self._snapshot_table_requests()
+                selected_table = []
+                table_due = False
+                if table_requests and time.perf_counter() >= next_table_due:
+                    selected_table, self._table_cursor = self._select_table_requests(
+                        openocd_mode, wave_items, table_requests
                     )
-                except Exception as exc:
-                    self.is_link_alive = False
-                    if s:
-                        try: s.close()
-                        except Exception: pass
-                    s = None
-                    self.active_socket = None
-                    self._report_link_lost(exc)
-                    break
-            else:
-                if self.jlink:
+                    next_table_due = time.perf_counter() + table_interval
+                    table_due = bool(selected_table)
+                items = list(wave_items)
+                if table_due:
+                    items.extend((("t", key), address, size)
+                                 for key, address, size in selected_table)
+                if items:
+                    deadline = cycle_start + self._cycle_deadline_seconds()
+                    self._cycle_skipped_keys = set()
+                    self._cycle_deadline_hit = False
                     try:
-                        with self.jlink_lock:
-                            packet = read_jlink_blocks(self.jlink, read_blocks)
-                        self.is_link_alive = True
+                        if openocd_mode:
+                            if s is None or not self.is_link_alive:
+                                s = self._openocd_connect()
+                            results = self._openocd_read_all(
+                                s, items, self._readable_ranges, deadline=deadline
+                            )
+                        else:
+                            link = self.jlink
+                            if link is None:
+                                raise RuntimeError("J-Link 调试连接已断开")
+                            with self.jlink_lock:
+                                results = self._jlink_read_all(link, items, deadline=deadline)
+                            self.is_link_alive = True
                     except Exception as exc:
-                        self.is_link_alive = False
-                        self._report_link_lost(exc)
-                        break
+                        self._consecutive_read_errors += 1
+                        self._consecutive_successes = 0
+                        self._report_warning(f"采样读取失败，正在重试：{exc}")
+                        if openocd_mode:
+                            self._openocd_close(s)
+                            s = None
+                        if self._consecutive_read_errors >= 3:
+                            self.is_link_alive = False
+                            self._report_link_lost(exc)
+                            break
+                        if table_due:
+                            self.table_signal.emit(
+                                {key: None for key, _address, _size in selected_table},
+                                {key for key, _address, _size in selected_table},
+                            )
+                        delay = min(0.2, 0.03 * self._consecutive_read_errors)
+                        waiter.wait_until(time.perf_counter() + delay,
+                                          should_stop=lambda: not self.running)
+                        continue
+                    skipped_keys = self._cycle_skipped_keys
+                    attempted_table = [
+                        request for request in selected_table
+                        if ("t", request[0]) not in skipped_keys
+                    ]
+                    any_valid = any(value is not None for value in results.values())
+                    if not any_valid:
+                        if not self._cycle_deadline_hit:
+                            self._consecutive_read_errors += 1
+                            self._consecutive_successes = 0
+                            self._report_warning("采样读取返回无效数据，正在重试")
+                            if table_due:
+                                self.table_signal.emit(
+                                    {key: None for key, _address, _size in selected_table},
+                                    {key for key, _address, _size in selected_table},
+                                )
+                            if self._consecutive_read_errors >= 3:
+                                self._report_link_lost("采样读取连续失败")
+                                break
+                            waiter.wait_until(time.perf_counter() + 0.05,
+                                              should_stop=lambda: not self.running)
+                            continue
+                    else:
+                        if self._consecutive_read_errors:
+                            self._consecutive_read_errors = 0
+                            self._last_warning_text = ""
+                            self.warning_signal.emit("")
+                        if openocd_mode:
+                            self.is_link_alive = True
+                            if (not self._openocd_scatter
+                                    and not self._openocd_scatter_rechecked):
+                                self._openocd_scatter_rechecked = True
+                                try:
+                                    self._probe_openocd_scatter(s)
+                                except Exception:
+                                    pass
+                        packet = {}
+                        for channel in parsed_channels:
+                            data = results.get(("w", channel["ch_idx"]))
+                            if data is not None:
+                                raw = int.from_bytes(data, "little")
+                                packet[channel["ch_idx"]] = decode_sample_value(raw, channel)
+                        if packet:
+                            local_batch.append((t_now, packet))
+                        if table_due:
+                            self.table_signal.emit(
+                                {
+                                    key: results.get(("t", key))
+                                    for key, _address, _size in attempted_table
+                                },
+                                {key for key, _address, _size in attempted_table},
+                            )
+                if len(local_batch) >= 512 or (t_now - last_flush_time > 0.025):
+                    if self.running and local_batch:
+                        self._emit_or_buffer(local_batch)
+                    local_batch, last_flush_time = [], t_now
+
+                if wave_active:
+                    rate_rounds += 1
+                    mono_now = time.perf_counter()
+                    if mono_now - rate_window_start >= 0.5:
+                        elapsed = mono_now - rate_window_start
+                        if elapsed > 0:
+                            self.rate_signal.emit(rate_rounds / elapsed)
+                            target_hz = (1.0 / self._target_interval
+                                         if self._target_interval > 0.0 else 0.0)
+                            effective_period = max(self._target_interval,
+                                                   self._effective_interval)
+                            effective_hz = (1.0 / effective_period
+                                            if effective_period > 0.0 else 0.0)
+                            self.pacing_signal.emit(target_hz, effective_hz)
+                        rate_rounds = 0
+                        rate_window_start = mono_now
+                mono_now = time.perf_counter()
+                if wave_active:
+                    self._record_cycle(mono_now - cycle_start, mono_now)
+                    period = max(self._target_interval, self._effective_interval)
                 else:
-                    self.is_link_alive = False
-                    self._report_link_lost("J-Link 调试连接已断开")
-                    break
-
-            if packet: local_batch.append((t_now, packet))
-            # Keep Qt event traffic bounded at high sample rates.  A signal
-            # carries a batch, so emitting once per 20 samples can otherwise
-            # enqueue hundreds of GUI events per second at 8 kHz.
-            if len(local_batch) >= 512 or (t_now - last_flush_time > 0.025):
-                if self.running and local_batch: self.data_received.emit(local_batch)
-                local_batch, last_flush_time = [], t_now
-            if self.sample_delay > 0: time.sleep(self.sample_delay)
-
-        if s: 
-            try: s.close()
-            except: pass
-        self.active_socket = None
+                    period = table_interval if table_requests else 0.05
+                if period > 0.0:
+                    elapsed_cycle = time.perf_counter() - cycle_start
+                    delay = period - elapsed_cycle
+                    if delay > 0.0:
+                        waiter.wait_until(time.perf_counter() + delay,
+                                          should_stop=lambda: not self.running)
+        finally:
+            waiter.close()
+            if openocd_mode:
+                self._openocd_close(s)
+            else:
+                self.active_socket = None
 
     def stop(self, wait_ms=250):
         self.running = False
+        with self._batch_lock:
+            self._pending_batch = []
         sock = self.active_socket
         if sock:
-            try: sock.shutdown(socket.SHUT_RDWR)
-            except Exception: pass
-            try: sock.close()
-            except Exception: pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
             self.active_socket = None
         return self.wait(max(0, int(wait_ms)))

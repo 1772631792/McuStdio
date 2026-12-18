@@ -14,10 +14,12 @@ from ..common import (
     QTreeWidgetItem,
     QVBoxLayout,
     Qt,
+    SampleBuffer,
     json,
     np,
     scalar_size,
     struct,
+    type_label,
 )
 from ..widgets import (
     InPlaceEditLineEdit,
@@ -73,13 +75,18 @@ class _WindowVariablesMixin:
         menu = RoundedMenu(self)
         menu.setStyleSheet(self.popup_menu_style)
         is_container = "{结构体/数组}" in item.text(2)
+        pointer_meta = item.data(0, self.POINTER_CHILD_ROLE)
+        pointer_info = None if isinstance(pointer_meta, dict) else self.type_info_for_path(path)
+        is_pointer = bool(pointer_info and pointer_info.get("kind") == "pointer")
         slider_key = self._inline_slider_key(tree, path)
         has_inline_slider = bool(slider_key and slider_key in self.inline_slider_states)
         inline_slider = self.inline_slider_widgets.get(slider_key)
+        style_actions = {}
         channel_actions = []
         export_action = None
         slider_action = None
         slider_restore_action = None
+        pointer_action = None
         if not is_container:
             channel_menu = menu.addMenu("添加到波形通道")
             for channel_idx, title in enumerate(("CH1", "CH2", "CH3")):
@@ -90,6 +97,39 @@ class _WindowVariablesMixin:
             color_menu = menu.addMenu("曲线颜色")
             color_menu.setIcon(self._color_icon(self._curve_color(path)))
             self._populate_curve_color_menu(color_menu, path)
+            curve_style = self._curve_display(path)
+            style_menu = menu.addMenu("波形显示样式")
+            base_menu = style_menu.addMenu("显示进制")
+            style_actions = {}
+            for base_key, base_label in (("DEC", "DEC"), ("HEX", "HEX"), ("BIN", "BIN")):
+                action = base_menu.addAction(base_label)
+                action.setCheckable(True)
+                action.setChecked(base_key == curve_style["base"])
+                style_actions[action] = (
+                    lambda variable=path, selected=base_key:
+                    self.set_curve_base(variable, selected)
+                )
+            line_menu = style_menu.addMenu("线型")
+            for line_key, line_label in (("solid", "实线"), ("dash", "虚线"), ("dot", "点线")):
+                action = line_menu.addAction(line_label)
+                action.setCheckable(True)
+                action.setChecked(line_key == curve_style["line"])
+                style_actions[action] = (
+                    lambda variable=path, selected=line_key:
+                    self.set_curve_line_style(variable, selected)
+                )
+            gain_action = style_menu.addAction(f"临时增益…（当前 ×{curve_style['gain']:g}）")
+            style_actions[gain_action] = lambda variable=path: self._prompt_curve_gain(variable)
+            plus_action = style_menu.addAction("增益 +0.1")
+            style_actions[plus_action] = (
+                lambda variable=path:
+                self.set_curve_gain(variable, self._curve_display(variable)["gain"] + 0.1)
+            )
+            minus_action = style_menu.addAction("增益 -0.1")
+            style_actions[minus_action] = (
+                lambda variable=path:
+                self.set_curve_gain(variable, self._curve_display(variable)["gain"] - 0.1)
+            )
             menu.addSeparator()
             slider_action = menu.addAction("设置滑条参数…" if inline_slider else "打开滑动调节")
             slider_action.setEnabled(self.variable_write_spec(path, for_slider=True) is not None)
@@ -97,18 +137,26 @@ class _WindowVariablesMixin:
                 slider_restore_action = menu.addAction("恢复普通数值显示")
             export_action = menu.addAction("导出该变量 CSV…")
             export_action.setEnabled(path in self.ch_paths)
+            if is_pointer:
+                pointer_action = menu.addAction(
+                    "收起指针内容（只读）" if item.childCount() else "展开指针内容（只读）"
+                )
             menu.addSeparator()
 
         history_action = menu.addAction("清空历史采样数据…")
         m_del = menu.addAction("删除整组变量及其子成员")
         act = menu.exec(tree.viewport().mapToGlobal(pos))
 
-        if act in channel_actions:
+        if act in style_actions:
+            style_actions[act]()
+        elif act in channel_actions:
             target_plot = channel_actions.index(act)
             if channel_actions[target_plot].isChecked():
                 self.bind_tree_item_to_channel(target_plot, item)
             else:
                 self.set_plot_channel_visible(path, target_plot, False)
+        elif pointer_action is not None and act == pointer_action:
+            self.toggle_pointer_expansion(tree, item, path)
         elif act == m_del:
             root_item = item
             while root_item.parent(): root_item = root_item.parent()
@@ -155,8 +203,8 @@ class _WindowVariablesMixin:
                 self.ch_paths.append(path)
                 self.ch_types.append(v_type)
                 self.ch_addrs.append(hex(absolute_address))
-                self.ch_buffers.append([])
-                self.ch_time_stamps.append([])
+                self.ch_buffers.append(SampleBuffer())
+                self.ch_time_stamps.append(SampleBuffer())
             if path not in self.plot_active_paths[plot_idx]:
                 self.plot_active_paths[plot_idx].append(path)
         self._curve_color(path)
@@ -184,6 +232,8 @@ class _WindowVariablesMixin:
                         self.plot_widgets[p_idx].removeItem(self.plot_curves_dict[p_idx][path])
                         del self.plot_curves_dict[p_idx][path]
                     except: pass
+                try: self._remove_plot_band(p_idx, path)
+                except Exception: pass
         self.ch_paths.pop(ch_idx)
         self.ch_types.pop(ch_idx)
         self.ch_addrs.pop(ch_idx)
@@ -212,6 +262,74 @@ class _WindowVariablesMixin:
     def format_channel_value(value):
         """Keep the bottom channel display compact and width-stable."""
         return f"{float(value):.6g}"
+
+    def toggle_pointer_expansion(self, tree, item, path):
+        """Expand/collapse a pointer's target as read-only watch rows."""
+        if item.childCount():
+            while item.childCount():
+                child = item.takeChild(0)
+                del child
+            return
+        info = self.type_info_for_path(path)
+        if not info or info.get("kind") != "pointer":
+            return
+        target = info.get("target")
+        if not isinstance(target, dict):
+            return
+        leaves = []
+
+        def walk(node, offset, label, depth):
+            if not isinstance(node, dict) or len(leaves) >= 64 or depth > 12:
+                return
+            kind = node.get("kind")
+            if kind in ("scalar", "enum", "pointer"):
+                size = scalar_size(node)
+                if size:
+                    leaves.append((offset, size, node, label))
+                return
+            if kind in ("struct", "union"):
+                for member in node.get("members", ()):
+                    member_offset = int(member.get("offset", 0) or 0)
+                    walk(
+                        member.get("type"),
+                        offset + member_offset,
+                        f"{label}.{member.get('name', '?')}",
+                        depth + 1,
+                    )
+                return
+            if kind == "array":
+                element = node.get("element")
+                count = int(node.get("count", 0) or 0)
+                element_size = scalar_size(element) if isinstance(element, dict) else 0
+                if not element_size or count <= 0:
+                    return
+                for index in range(min(count, 64)):
+                    walk(
+                        element,
+                        offset + index * element_size,
+                        f"{label}[{index}]",
+                        depth + 1,
+                    )
+
+        walk(target, 0, "*", 0)
+        if not leaves:
+            return
+        for offset, size, node, label in leaves:
+            display_label = "*ptr" if label == "*" else label
+            display_path = f"{path}->{label}"
+            child = QTreeWidgetItem([display_label, type_label(node), "读取中..."])
+            child.setData(0, Qt.ItemDataRole.UserRole, display_path)
+            child.setData(0, self.POINTER_CHILD_ROLE, {
+                "parent": path,
+                "offset": offset,
+                "size": size,
+                "info": node,
+                "type": type_label(node),
+                "display_path": display_path,
+            })
+            child.setToolTip(2, "只读指针展开：指向地址变化会自动复验并重试")
+            item.addChild(child)
+        item.setExpanded(True)
 
     def quick_add_variable(self):
         name = self.input_name.text().strip()
@@ -412,7 +530,22 @@ class _WindowVariablesMixin:
                 variables.append(path)
         return sorted(variables, key=str.casefold)
 
+    def is_writable_variable_address(self, address, size):
+        """Writes must stay inside ELF SHF_WRITE|SHF_ALLOC RAM sections."""
+        ranges = getattr(self.elf_db, "writable_ranges", None) or ()
+        if not ranges:
+            return True
+        try:
+            start = int(address)
+            end = start + int(size)
+        except (TypeError, ValueError):
+            return False
+        if end <= start:
+            return False
+        return any(int(lower) <= start and end <= int(upper) for lower, upper in ranges)
+
     def variable_write_spec(self, path, for_slider=False):
+        self._last_variable_write_block_reason = ""
         row = next((item for item in self.db.get_all_vars() if item[0] == path), None)
         if row is None:
             return None
@@ -435,12 +568,18 @@ class _WindowVariablesMixin:
             signed = "int" in normalized and "uint" not in normalized
         if size not in (1, 2, 4, 8):
             return None
+        if not self.is_writable_variable_address(address, size):
+            self._last_variable_write_block_reason = (
+                f"地址 0x{int(address):08X} 不在当前 ELF 的可写 RAM 段内，已禁止写入"
+            )
+            return None
         return {
             "path": path, "type": v_type, "address": int(address), "size": size,
             "info": info, "is_float": is_float, "signed": signed,
         }
 
     def queue_variable_write(self, path, value):
+        self._last_variable_write_block_reason = ""
         if not variable_write_available(
             self.backend_suspended,
             self.flash_sequence_active,
@@ -451,6 +590,11 @@ class _WindowVariablesMixin:
             return 0
         spec = self.variable_write_spec(path)
         if spec is None:
+            reason = getattr(self, "_last_variable_write_block_reason", "")
+            if reason and hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setToolTip(reason)
+            return 0
+        if hasattr(self, "_confirm_firmware_match_for_write") and not self._confirm_firmware_match_for_write():
             return 0
         try:
             if spec["info"] is not None:
@@ -475,7 +619,6 @@ class _WindowVariablesMixin:
         elif hasattr(self, "lbl_status_text"):
             self.lbl_status_text.setText(f"变量写入失败：{path}")
             self.lbl_status_text.setToolTip(error)
-            self._handle_backend_connection_lost(error)
         self.variable_write_result.emit(path, sequence, success, error, value)
 
     def add_elf_variable(self, root, target_slot=-1):
@@ -507,6 +650,11 @@ class _WindowVariablesMixin:
         # An inline slider is restored only through its explicit context-menu
         # action.  Never replace it with the ordinary double-click editor.
         path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
+        if isinstance(item.data(0, self.POINTER_CHILD_ROLE), dict):
+            return
+        type_info = self.type_info_for_path(path)
+        if type_info is not None and type_info.get("kind") == "pointer":
+            return
         if self._inline_slider_key(tree, path) in self.inline_slider_states:
             return
         val_text = item.text(2)
@@ -552,8 +700,12 @@ class _WindowVariablesMixin:
             sequence = self.queue_variable_write(path, value)
             if sequence:
                 item.setText(2, new_text)
+                item.setToolTip(2, "")
             else:
-                item.setText(2, "写入失败")
+                reason = getattr(self, "_last_variable_write_block_reason", "")
+                item.setText(2, "地址不可写" if reason else "写入失败")
+                if reason:
+                    item.setToolTip(2, reason)
         except (ValueError, OverflowError, struct.error):
             item.setText(2, "输入无效")
 

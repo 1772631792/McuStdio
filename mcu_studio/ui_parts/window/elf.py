@@ -116,6 +116,8 @@ class _WindowElfMixin:
         try:
             self.elf_db = refreshed
             self.symbol_cache = dict(refreshed.symbols)
+            self.pointer_values = {}
+            self._last_good_table_values = {}
 
             for tree in self.debug_trees.values():
                 tree.clear()

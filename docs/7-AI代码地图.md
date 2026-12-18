@@ -2,7 +2,7 @@
 
 > 读者：接手本项目的其他 AI / 新同学。
 > 目标：用最少的时间建立"改哪里、谁调谁、什么不能碰"的整体认知。
-> 本文件描述**重构后的结构**。重构只搬运代码、生成 import、拆分文件，没有改变运行时行为；唯一的运行行为修复是 V2.5.5 的关闭路径（见第 9 节），它与结构重构分开提交。
+> 本文件描述**重构后的结构**。重构只搬运代码、生成 import、拆分文件，没有改变运行时行为；V2.5.5 的关闭路径（见第 9 节）、V2.5.6 的 AI 接入/测量分析/清空历史等行为变更均在对应章节记录。
 > 使用建议：按符号名检索，不要依赖行号（行号会随修改漂移）。
 
 ---
@@ -11,12 +11,12 @@
 
 | 位置 | 作用 | 约束 |
 | --- | --- | --- |
-| `main.py` | 唯一进程入口；`--self-test` 走离屏自检 | 外部文件，本次重构未改动 |
+| `main.py` | 唯一进程入口；`--self-test` 走离屏自检；`--mcp` 运行 stdio MCP 服务器 | 内部模块必须用静态 import，供 PyInstaller 追踪 |
 | `mcu_studio/__init__.py` | 延迟导入 `mcu_studio.ui.run_application`，包导入时不加载 Qt | 保持延迟导入 |
 | `mcu_studio/ui.py` | **门面（facade）**：只做 re-export + `__all__` | `build.py` 的 `REQUIRED_SOURCE_FILES` 强制要求该文件存在，**不可删除/改名/变成包** |
-| `build.py` | PyInstaller 单文件构建 + 打包自检 | 外部文件，未改动；不读取新增模块清单 |
-| `packaging/Mcu_Studio.spec` | PyInstaller `Analysis` 从 `main.py` 静态追踪依赖 | 新增模块必须使用**静态** `from .x import y`，禁止 `importlib` 动态加载，否则打包漏模块 |
-| `tools/validate_project.py` | 无硬件回归校验（含离屏构造窗口） | 通过 `ui.<name>` 访问公开名字，门面必须一直 re-export 这些名字 |
+| `build.py` | PyInstaller 单文件构建 + 打包自检；`REQUIRED_SOURCE_FILES` 校验入口、`ui_parts` 子包、`ai_bridge.py` 与 `mcp` 关键文件 | 新增关键文件须同步加入清单 |
+| `packaging/Mcu_Studio.spec` | PyInstaller `Analysis` 从 `main.py` 静态追踪依赖；`hiddenimports` 含 `mcp` 包与 `mcu_studio.ui_parts.mcp_dialog` | 新增模块必须使用**静态** `from .x import y`，禁止 `importlib` 动态加载，否则打包漏模块 |
+| `tools/validate_project.py` | 无硬件回归校验（含离屏构造窗口）；MCP 由 `mcp/tests/` 独立单测覆盖 | 通过 `ui.<name>` 访问公开名字，门面必须一直 re-export 这些名字 |
 
 调用链：
 
@@ -29,7 +29,7 @@ main.py
 
 `run_application()` 的职责：创建 `QApplication` → 应用主题 `DARK_STYLE` → 打开 `LiveWatchDB` → `LoginConfigDialog.exec()` → 连接成功则构造 `MCUStudioWindow` 并 `show()`；窗口通过 `session_closed("config" | "exit")` 决定回到配置页还是退出进程。
 
-若当前配置档勾选了 AI 接入（`ai_bridge_enabled=1`），`MCUStudioWindow.__init__` 末尾会用 `QTimer.singleShot(0, start_ai_bridge)` 启动 `mcu_studio/ai_bridge.py` 的回环 HTTP 服务（默认 8765，自动换端口，写 `%TEMP%\mcu_studio_bridge.json`）。请求经 `_Dispatcher` queued 信号切回 GUI 线程执行；关闭路径调用 `stop_ai_bridge()` 停止服务。细节见 `doc/AI_BRIDGE.md`。
+若当前配置档勾选了 AI 接入（`ai_bridge_enabled=1`），`MCUStudioWindow.__init__` 末尾会用 `QTimer.singleShot(0, start_ai_bridge)` 启动 `mcu_studio/ai_bridge.py` 的回环 HTTP 服务（默认 8765，自动换端口，写入用户级实例注册表 `%LOCALAPPDATA%\McuStudio\agent-bridges\<pid>.json` 并兼容 `%TEMP%\mcu_studio_bridge.json`）。请求经 `_Dispatcher` queued 信号切回 GUI 线程执行；关闭路径调用 `stop_ai_bridge()` 停止服务。对外 MCP 服务器、工具定义、客户端配置与命令行全部在根目录 `mcp/` 包中。细节见 `docs/8-AI接入与MCP.md`。
 
 ---
 
@@ -37,13 +37,25 @@ main.py
 
 依赖只能从下层指向上层（箭头 = import 方向），**不允许反向、不允许循环**。
 
+### 界面区域与代码模块对应
+
+![主工作站界面](../assets/screenshots/v2-workspace-sliders.png)
+
+| 界面区域 | 主要代码位置 |
+| --- | --- |
+| 顶部工具栏、调试标签页、快捷键 | `ui_parts/window/lifecycle.py`（`init_ui`、`keyPressEvent`） |
+| 左侧变量树、右键菜单、内联滑条、写值 | `ui_parts/window/variables.py`、`ui_parts/sliders.py`、`ui_parts/widgets.py` |
+| 右侧波形、FFT、测量/测量分析、十字光标 | `ui_parts/window/plot.py`、`spectrum.py` |
+| CH 卡片、采样线程、历史落库、状态栏 | `ui_parts/window/sampling.py`、`ui_parts/window/workspace.py`、`workers.py` |
+| 登录/配置页、MCP 配置对话框 | `ui_parts/login.py`、`ui_parts/dialogs.py`、`ui_parts/mcp_dialog.py` |
+
 ```
 mcu_studio/
 ├─ __init__.py          # 包入口，延迟导入 run_application
 ├─ core.py              # ELF 数据库、配置、探针发现、OpenOCD 进程
 ├─ spectrum.py          # FFT 计算
 ├─ workers.py           # 全部 QThread 后台任务
-├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 doc/AI_BRIDGE.md）
+├─ ai_bridge.py         # 本机 HTTP 控制接口（AI 接入，见 8-AI接入与MCP.md）
 ├─ ui.py                # 门面（re-export；build.py 要求此文件存在）
 └─ ui_parts/
    ├─ __init__.py
@@ -51,12 +63,13 @@ mcu_studio/
    ├─ theme.py          # QSS 样式（纯字符串）
    ├─ widgets.py        # 主题化基础控件与模块级别名
    ├─ dialogs.py        # ELF 变量、J-Link 器件、解析器对话框
+   ├─ mcp_dialog.py     # AI 接入：MCP 客户端配置与连通性检测对话框
    ├─ sliders.py        # 滑条辅助函数与滑条控件
    ├─ login.py          # 登录 / 配置窗口
    └─ window/
       ├─ __init__.py
       ├─ window.py      # MCUStudioWindow 组合 + run_application
-      ├─ lifecycle.py   # 构造、init_ui、标签页、键盘事件
+      ├─ lifecycle.py   # 构造、init_ui、标签页、键盘事件、AI 接入对话框入口
       ├─ elf.py         # ELF 解析、符号解析、内存访问
       ├─ backend.py     # 连接/重连/烧录/心跳
       ├─ workspace.py   # 布局持久化、变量与 ELF 同步
@@ -64,6 +77,15 @@ mcu_studio/
       ├─ variables.py   # 变量树操作、通道绑定、滑条、写值
       ├─ plot.py        # 波形/FFT/测量/绘图菜单
       └─ close.py       # 关闭路径
+mcp/                    # 全部 MCP/Agent 接入代码（纯标准库，独立于 Qt）
+├─ __init__.py         # 包说明与版本读取
+├─ __main__.py         # python -m mcp
+├─ server.py           # stdio MCP 服务器（JSON-RPC、进度通知、取消）
+├─ tools.py            # 工具清单/schema/注解/路由单一真源
+├─ bridge_client.py    # 实例注册表/发现文件定位、多实例选择、HTTP 调用
+├─ configs.py          # 常见客户端配置合并/移除/预览、连通性握手
+├─ cli.py              # 命令行客户端与 config 管理
+└─ tests/test_mcp.py   # 无硬件单元测试
 ```
 
 依赖方向（只能向下，禁止反向或循环）：
@@ -82,20 +104,22 @@ ui.py
 
 | 层 | 文件 | 约行数 | 职责 | 允许依赖 |
 | --- | --- | --- | --- | --- |
-| 0 | `ui_parts/common.py` | 67 | 标准库、PyQt6、`core`、`workers`、`spectrum` 的统一导入；`FIRMWARE_FILE_FILTER`；`pg.setConfigOptions`；`pylink` 可选导入 | 标准库、PyQt6、pyqtgraph、core、workers、spectrum |
+| 0 | `ui_parts/common.py` | 71 | 标准库、PyQt6、`core`、`workers`、`spectrum` 的统一导入；`FIRMWARE_FILE_FILTER`；`pg.setConfigOptions`；`pylink` 可选导入 | 标准库、PyQt6、pyqtgraph、core、workers、spectrum |
+| 0 | `mcp/` | — | MCP 服务器/工具/桥接发现/客户端配置/CLI（纯标准库，供界面与外部 MCP 客户端共用） | 标准库 |
 | 0 | `ui_parts/theme.py` | 162 | `DARK_STYLE` / `LIGHT_STYLE` / `POPUP_MENU_STYLE` / `DARK_POPUP_MENU_STYLE`；`application_theme_stylesheet()` | 无（纯字符串） |
 | 1 | `ui_parts/widgets.py` | 424 | 主题化基础控件：`SilentMessageBox`、`HighContrastComboBox`、`PathComboBox`、`HighContrastCheckBox`、`RoundedMenu`、`DetachableTabBar`、`DebugVariableTree`、`FloatingDebugWindow`、`InPlaceEditLineEdit`；模块级别名 `QMessageBox` / `QComboBox` / `QCheckBox` | common、theme |
 | 2 | `ui_parts/dialogs.py` | 541 | `ElfVariableDialog`（ELF 变量选择）、`JLinkDeviceDialog`（器件选择）、`AdvanceCParserDialog` | common、theme、widgets |
 | 2 | `ui_parts/sliders.py` | 663 | `automatic_slider_profile`、`variable_write_available`、`rotating_batch`、`InlineVariableSlider`、`VariableSliderRow`、`VariableSliderDialog` | common、theme、widgets |
-| 3 | `ui_parts/login.py` | 725 | `LoginConfigDialog`：配置档、J-Link / OpenOCD 路径、探针扫描、主题 | common、theme、widgets、dialogs |
-| 4 | `ui_parts/window/lifecycle.py` | 757 | `_WindowLifecycleMixin`：构造、`init_ui`、标签页增删/拖出、键盘与事件过滤 | 下层全部 |
+| 3 | `ui_parts/login.py` | 767 | `LoginConfigDialog`：配置档、J-Link / OpenOCD 路径、探针扫描、主题、AI 接入开关与 MCP 配置入口 | common、theme、widgets、dialogs、mcp |
+| 3 | `ui_parts/mcp_dialog.py` | 374 | `McpAccessDialog`：AI 接入状态、MCP 客户端配置写入/移除/复制与连通性检测 | common、widgets、mcp |
+| 4 | `ui_parts/window/lifecycle.py` | 805 | `_WindowLifecycleMixin`：构造、`init_ui`、标签页增删/拖出、键盘与事件过滤、AI 接入入口 | 下层全部 |
 | 4 | `ui_parts/window/elf.py` | 299 | `_WindowElfMixin`：ELF/AXF 解析、符号解析、内存读写、TCL 命令 | 下层全部 |
 | 4 | `ui_parts/window/backend.py` | 493 | `_WindowBackendMixin`：连接/重连/断开、烧录、复位、心跳 | 下层全部 |
-| 4 | `ui_parts/window/workspace.py` | 425 | `_WindowWorkspaceMixin`：布局、工作区持久化、已保存变量与 ELF 同步、CSV 导出 | 下层全部 |
-| 4 | `ui_parts/window/sampling.py` | 335 | `_WindowSamplingMixin`：采样线程、历史落库、低速表格刷新 | 下层全部 |
-| 4 | `ui_parts/window/variables.py` | 572 | `_WindowVariablesMixin`：变量树右键菜单、通道绑定、内联滑条、RAM 写入队列 | 下层全部 |
-| 4 | `ui_parts/window/plot.py` | 991 | `_WindowPlotMixin`：波形/FFT 绘制、测量、十字光标、绘图右键菜单 | 下层全部 |
-| 4 | `ui_parts/window/close.py` | 205 | `_WindowCloseMixin`：强制退出、优雅关闭、有界重试、关闭诊断日志 | 下层全部 |
+| 4 | `ui_parts/window/workspace.py` | 597 | `_WindowWorkspaceMixin`：布局、工作区持久化、已保存变量与 ELF 同步、清空历史、CSV 导出 | 下层全部 |
+| 4 | `ui_parts/window/sampling.py` | 394 | `_WindowSamplingMixin`：采样线程、历史落库、低速表格刷新 | 下层全部 |
+| 4 | `ui_parts/window/variables.py` | 593 | `_WindowVariablesMixin`：变量树右键菜单、通道绑定、内联滑条、RAM 写入队列 | 下层全部 |
+| 4 | `ui_parts/window/plot.py` | 1961 | `_WindowPlotMixin`：波形/FFT 绘制、测量分析（区间统计/阶跃响应）、十字光标、绘图右键菜单 | 下层全部 |
+| 4 | `ui_parts/window/close.py` | 213 | `_WindowCloseMixin`：强制退出、优雅关闭、有界重试、关闭诊断日志 | 下层全部 |
 | 5 | `ui_parts/window/window.py` | 96 | 组合 `MCUStudioWindow`（信号 + 类常量 + MRO）与 `run_application()` | 全部 Mixin、common、theme、login |
 | 6 | `ui.py` | 298 | 门面：显式 re-export 上述公开名字 + `__all__` | 上述全部 |
 
@@ -138,13 +162,13 @@ Mixin 职责速查：
 
 | Mixin | 典型方法（检索关键字） |
 | --- | --- |
-| `_WindowLifecycleMixin` | `__init__`、`init_ui`、`create_new_debug_tab`、`detach_debug_tab`、`attach_debug_tab`、`keyPressEvent`、`eventFilter` |
+| `_WindowLifecycleMixin` | `__init__`、`init_ui`、`create_new_debug_tab`、`detach_debug_tab`、`attach_debug_tab`、`keyPressEvent`、`eventFilter`、`start_ai_bridge`、`open_ai_access_dialog` |
 | `_WindowElfMixin` | `reload_elf_symbols`、`_parse_elf_in_background`、`check_elf_file_changed`、`decode_value`、`read_memory_bytes`、`send_tcl_cmd` |
 | `_WindowBackendMixin` | `force_reconnect_engine`、`disconnect_backend`、`flash_elf_by_user`、`handle_flash_finished`、`update_hardware_heartbeat` |
-| `_WindowWorkspaceMixin` | `save_workspace_state`、`restore_workspace_state`、`handle_layout_changed`、`move_debug_variable`、`export_variable_csv` |
+| `_WindowWorkspaceMixin` | `save_workspace_state`、`restore_workspace_state`、`handle_layout_changed`、`move_debug_variable`、`clear_saved_history`、`export_variable_csv` |
 | `_WindowSamplingMixin` | `restart_sampling_thread`、`stop_sampling_thread`、`handle_high_speed_data`、`low_speed_tree_refresh` |
 | `_WindowVariablesMixin` | `show_context_menu`、`bind_tree_item_to_channel`、`enable_inline_slider`、`queue_variable_write`、`remove_variable_root` |
-| `_WindowPlotMixin` | `update_plot_canvas`、`configure_fft`、`_update_fft_plot`、`handle_plot_mouse_move`、`show_plot_context_menu` |
+| `_WindowPlotMixin` | `update_plot_canvas`、`configure_fft`、`_update_fft_plot`、`handle_plot_mouse_move`、`show_plot_context_menu`、`open_measurement_detail`、`start_canvas_auto_adapt` |
 | `_WindowCloseMixin` | `closeEvent`、`_force_close_from_titlebar`、`_retry_close_after_workers`、`_trace_close` |
 
 ---
@@ -160,6 +184,7 @@ MCUStudioWindow.__init__            (_WindowLifecycleMixin)
 ├─ timer_table(200ms) / timer_plot(30ms) / timer_heartbeat(300ms)
 ├─ elf_watch_timer(1000ms)
 ├─ singleShot(0, _start_initial_elf_load)        # 先显示界面再解析
+├─ 若配置档已开启 AI 接入：singleShot(0, start_ai_bridge)
 └─ singleShot(0, _start_initial_backend_connection)
    └─ force_reconnect_engine(initial=True)       # 后台线程连接，失败不影响界面
 
@@ -180,7 +205,7 @@ run_application()
 | --- | --- | --- | --- |
 | `DebuggerDiscoveryWorker` | 登录窗口"自动检测" | `progress_signal` / `finished_signal` | 全盘扫描 J-Link / OpenOCD |
 | `ElfParseWorker` | 初始加载 / 重新提取 | `result_ready` | 后台解析 ELF/DWARF |
-| `HighSpeedSamplingWorker` | `restart_sampling_thread` | `data_received(list)` / `link_lost(str)` | 采样主循环，批次 512 点或 25ms 刷一次 |
+| `HighSpeedSamplingWorker` | `restart_sampling_thread` | `data_received(list)` / `link_lost(str)` / `rate_signal(float)` | 采样主循环，J-Link 用 `read_jlink_blocks` 对齐 32 位字读取；批次 512 点或 25ms 刷一次 |
 | `LowSpeedReadWorker` | `low_speed_tree_refresh` | `finished_signal(dict, str)` | 表格可见行的低速读取 |
 | `VariableWriteWorker` | `queue_variable_write` | `finished_signal` | 常驻，按变量 key 合并待写值 |
 | `ElfFlashWorker` | `_start_pending_flash` | `finished_signal(bool, str, link)` | 调用 `JLink.exe` |
@@ -188,6 +213,7 @@ run_application()
 | `BackendCloseWorker` | `_close_native_link_async` | `finished_signal(str)` | 关闭旧 J-Link 句柄 |
 | `BackendReconnectWorker` | `_start_backend_reconnect` | `finished_signal(bool, str, backend)` | 新建后端 |
 | `SampleHistoryWriter` | `handle_high_speed_data` | `error_signal` | 批量写 SQLite，环形裁剪 100 万行 |
+| `HistoryClearWorker` | `clear_saved_history`（后台模式） | `finished_signal(int, str)` | 停止历史写入线程，删除当前配置档 `sample_history` 并 `VACUUM` |
 
 共享状态与保护：
 
@@ -204,9 +230,9 @@ run_application()
 
 ```
 HighSpeedSamplingWorker.run()                # 后台线程
-├─ 按通道地址分组（build_contiguous_read_blocks）
-├─ J-Link: memory_read8/16/32（持 jlink_lock）
-├─ OpenOCD: mdw/mdh/mdb 合并命令（TCL socket）
+├─ 按通道地址分组（build_contiguous_read_blocks，max_bytes=512）
+├─ J-Link: read_jlink_blocks → 对齐 32 位字 memory_read32（持 jlink_lock）
+├─ OpenOCD: mdw 合并块读取或 mdw/mdh/mdb 合并命令（TCL socket）
 └─ data_received(batch)  ── Qt 队列连接 ──►  GUI 线程
    └─ MCUStudioWindow.handle_high_speed_data(batch)
       ├─ buffer_mutex 内：
@@ -295,13 +321,14 @@ FFT 相关逻辑在 `ui_parts/window/plot.py`（`configure_fft`、`_update_fft_p
 
 ---
 
-## 9. 关闭路径（V2.5.5）
+## 9. 关闭路径（V2.5.5，V2.5.6 补充停止 AI 接入）
 
 ```
 closeEvent（_WindowCloseMixin）
 ├─ _trace_close(...)  →  %TEMP%\mcu_shutdown_trace.log
 ├─ _closing_for_config = False（X / Alt+F4 / 任务栏 / 任何内部 close）
 │  └─ _force_close_from_titlebar()
+│     ├─ stop_ai_bridge()（停止 AI 接入服务并清理实例文件）
 │     ├─ 停 UI 定时器
 │     ├─ 采样/写值线程 running=False（不 join）
 │     ├─ 关闭 TCL socket
@@ -314,6 +341,7 @@ closeEvent（_WindowCloseMixin）
    ├─ 停采样（300ms）、写线程（0ms）、历史线程（500ms）
    ├─ 异步关闭句柄
    ├─ 仍有线程 → 每 250ms 重试，最多 8 次（约 2s）→ 超限强制退出
+   ├─ stop_ai_bridge()
    └─ session_closed.emit("config") → 回配置页
 ```
 
@@ -366,13 +394,16 @@ python -m compileall -q mcu_studio
 # 2) 项目回归（无硬件；含 500 组合场景、窗口离屏构造、打包约束）
 python tools/validate_project.py
 
-# 3) 打包自检（离屏构造登录窗口）
+# 3) MCP 协议、工具与客户端配置单测
+python -m unittest discover -s mcp/tests -v
+
+# 4) 打包自检（离屏构造登录窗口）
 python main.py --self-test report.json
 ```
 
-> 不要在 IDE 里反复运行"显示窗口再 `processEvents()`"的临时脚本：离屏模式下 pyqtgraph 布局与定时器会让进程长时间无响应。日常验证用上面三条即可。
+> 不要在 IDE 里反复运行"显示窗口再 `processEvents()`"的临时脚本：离屏模式下 pyqtgraph 布局与定时器会让进程长时间无响应。日常验证用上面四条即可。
 
-`tools/validate_project.py` 覆盖：数据库/配置档、ELF 同步、OpenOCD 参数、J-Link 命令、打包路径、UI 离屏构造、500 组组合场景、Qt 绑定检查、diff 空白检查。任何一条失败都视为回归。
+`tools/validate_project.py` 覆盖：数据库/配置档、ELF 同步、OpenOCD 参数、J-Link 命令、打包路径、UI 离屏构造、500 组组合场景、Qt 绑定检查、diff 空白检查；`mcp/tests/` 覆盖 stdio 协议、工具清单、客户端配置合并/移除与连通性握手。任何一条失败都视为回归。
 
 ---
 
@@ -380,7 +411,7 @@ python main.py --self-test report.json
 
 | 项目 | 状态 |
 | --- | --- |
-| `ui.py` 单文件过大 | 已拆分：门面 298 行 + 15 个职责模块 |
+| `ui.py` 单文件过大 | 已拆分：门面 298 行 + 16 个职责模块 |
 | 关闭流程卡死/关不掉 | 已修复（V2.5.5，第 9 节） |
 | 关闭时放弃最后约 2 秒的工作区变化 | 设计取舍：X 路径不写数据库 |
 | `jlink_lock` 无超时、原生调用可能阻塞 | **待处理**（需行为层改造） |

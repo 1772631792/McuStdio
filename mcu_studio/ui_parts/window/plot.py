@@ -2,37 +2,50 @@
 
 from ..common import (
     DEFAULT_FFT_SETTINGS,
+    HistoryQueryWorker,
     QAbstractItemView,
+    QBrush,
     QColor,
     QDialog,
     QDoubleValidator,
+    QEvent,
     QFont,
     QFormLayout,
     QFrame,
+    QGraphicsPathItem,
     QGridLayout,
     QHeaderView,
     QHBoxLayout,
     QIcon,
+    QImage,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMutexLocker,
+    QObject,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPointF,
     QPushButton,
+    QRectF,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTimer,
+    QTransform,
     QVBoxLayout,
     QWidget,
     Qt,
+    SampleBuffer,
     WINDOW_LABELS,
     analyze_spectrum,
     bisect,
     html,
     json,
+    math,
     normalize_fft_settings,
     np,
     pg,
@@ -45,6 +58,283 @@ from ..widgets import (
     QMessageBox,
     RoundedMenu,
 )
+
+
+# Nominal EmberProbe-like curve width. WaveformPlot draws each curve as three
+# sub-pixel shifted 1px fast-path passes, which looks ~1.7px and avoids Qt's
+# slow wide-antialiased-pen stroker.
+CURVE_PEN_WIDTH = 1.7
+BAND_FILL_ALPHA = 0.28
+
+PLOT_Y_MODE_LABELS = {
+    "auto_full": "自动全屏",
+    "auto_center": "自动居中",
+    "fixed_full": "单次全屏",
+    "fixed_center": "单次居中",
+    "free": "自由缩放",
+}
+DEFAULT_PLOT_Y_MODES = ("auto_full", "auto_full", "auto_full")
+CURVE_LINE_STYLES = (("solid", "实线"), ("dash", "虚线"), ("dot", "点线"))
+CURVE_BASES = (("DEC", "DEC"), ("HEX", "HEX"), ("BIN", "BIN"))
+PLOT_UNDO_LIMIT = 20
+PLOT_UNDO_GROUP_SECONDS = 0.45
+
+
+def _format_display_number(value, base="DEC"):
+    """Format a displayed (gain-scaled) value in DEC, HEX or BIN."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(number):
+        return str(number)
+    base = str(base or "DEC").upper()
+    if base in ("HEX", "BIN"):
+        radix = 16 if base == "HEX" else 2
+        if abs(number - round(number)) < 1e-9:
+            integer = int(round(number))
+            if base == "HEX":
+                return f"-0x{-integer:X}" if integer < 0 else f"0x{integer:X}"
+            return f"-0b{-integer:b}" if integer < 0 else f"0b{integer:b}"
+        sign = "-" if number < 0 else ""
+        magnitude = abs(number)
+        integer = int(magnitude)
+        fraction = magnitude - integer
+        digits = ""
+        alphabet = "0123456789ABCDEF" if radix == 16 else "01"
+        for _ in range(4 if radix == 16 else 6):
+            fraction *= radix
+            digit = int(fraction)
+            digits += alphabet[digit]
+            fraction -= digit
+        prefix = "0x" if radix == 16 else "0b"
+        int_text = f"{integer:X}" if radix == 16 else f"{integer:b}"
+        return f"{sign}{prefix}{int_text}.{digits.rstrip('0') or '0'}"
+    if abs(number - round(number)) < 1e-9 and abs(number) < 1e15:
+        return str(int(round(number)))
+    return f"{number:.6g}"
+
+
+class _PlotPaintProbe(QObject):
+    """Measure real viewport paint duration for EmberProbe-style pacing."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = owner
+        self._start = None
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Paint and self._start is None:
+            self._start = time.perf_counter()
+            QTimer.singleShot(0, self._finish)
+        return False
+
+    def _finish(self):
+        start = self._start
+        if start is None:
+            return
+        self._start = None
+        elapsed = (time.perf_counter() - start) * 1000.0
+        owner = self._owner
+        previous = getattr(owner, "_plot_paint_ms", 0.0)
+        owner._plot_paint_ms = (elapsed if previous <= 0.0
+                                else previous + 0.2 * (elapsed - previous))
+
+
+def _create_plot_curve(plot_widget, pen, name=None, antialias=True):
+    """Create a curve on the immediate-mode WaveformPlot canvas."""
+    return plot_widget.plot(pen=pen, antialias=antialias, name=name)
+
+
+def _plot_envelope(x_values, y_values, max_points=4000, fast=False):
+    """Reduce a series into stable absolute power-of-two time columns.
+
+    Mirrors EmberProbe's columnBin + envelopeIndices: each column keeps its
+    first, minimum, maximum and last sample, and column edges stay on absolute
+    multiples of a power-of-two width so scrolling does not shift them.
+    """
+    x_values = np.asarray(x_values, dtype=np.float64)
+    y_values = np.asarray(y_values, dtype=np.float64)
+    count = min(x_values.size, y_values.size)
+    if count == 0:
+        return None
+    x_values, y_values = x_values[:count], y_values[:count]
+    if not (np.isfinite(x_values).all() and np.isfinite(y_values).all()):
+        finite = np.isfinite(x_values) & np.isfinite(y_values)
+        x_values, y_values = x_values[finite], y_values[finite]
+        count = x_values.size
+        if count == 0:
+            return None
+    column_count = max(1, int(max_points) // 4)
+    span = float(x_values[-1] - x_values[0])
+    raw_bin = span / column_count if span > 0 else 1.0
+    bin_width = 2.0 ** math.ceil(math.log2(raw_bin)) if raw_bin > 0 else 1.0
+    while True:
+        bin_index = np.floor(x_values * (1.0 / bin_width)).astype(np.int64)
+        starts = np.flatnonzero(
+            np.concatenate(([True], bin_index[1:] != bin_index[:-1]))
+        )
+        if starts.size <= column_count:
+            break
+        bin_width *= 2.0
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:] - 1
+    ends[-1] = count - 1
+    lengths = ends - starts + 1
+    minimum = np.minimum.reduceat(y_values, starts)
+    maximum = np.maximum.reduceat(y_values, starts)
+    if fast or count > 500_000:
+        # Fast path for dense series: dense columns keep their first/min/max/
+        # last values without locating exact extremum samples; the column is
+        # ~1-2px wide at screen resolution so the sub-pixel placement is
+        # visually identical.  Duplicate consecutive values are dropped.
+        groups = starts.size
+        x_first = x_values[starts]
+        x_last = x_values[ends]
+        centers = np.clip(
+            (bin_index[starts].astype(np.float64) + 0.5) * bin_width,
+            x_first, x_last,
+        )
+        x_arr = np.empty(groups * 4, dtype=np.float64)
+        y_arr = np.empty(groups * 4, dtype=np.float64)
+        x_arr[0::4] = x_first
+        x_arr[1::4] = centers
+        x_arr[2::4] = centers
+        x_arr[3::4] = x_last
+        first_y = y_values[starts]
+        last_y = y_values[ends]
+        falling = first_y > last_y
+        extreme_a = np.where(falling, maximum, minimum)
+        extreme_b = np.where(falling, minimum, maximum)
+        y_arr[0::4] = first_y
+        y_arr[1::4] = extreme_a
+        y_arr[2::4] = extreme_b
+        y_arr[3::4] = last_y
+        keep_a = extreme_a != first_y
+        previous = np.where(keep_a, extreme_a, first_y)
+        keep_b = extreme_b != previous
+        previous = np.where(keep_b, extreme_b, previous)
+        keep_last = last_y != previous
+        keep_mask = np.ones((groups, 4), dtype=bool)
+        keep_mask[:, 1] = keep_a
+        keep_mask[:, 2] = keep_b
+        keep_mask[:, 3] = keep_last
+        keep_flat = keep_mask.ravel()
+        x_arr = x_arr[keep_flat]
+        y_arr = y_arr[keep_flat]
+        point_column = np.repeat(np.arange(groups, dtype=np.int64), keep_mask.sum(axis=1))
+        per_column = keep_mask.sum(axis=1)
+        column_last = np.cumsum(per_column) - 1
+        column_first = column_last - per_column + 1
+        return (
+            x_arr, y_arr, point_column, column_first, column_last,
+            bin_index[starts], minimum, maximum, float(bin_width),
+        )
+    positions = np.arange(count, dtype=np.int64)
+    min_index = np.minimum.reduceat(
+        np.where(y_values == np.repeat(minimum, lengths), positions, count), starts
+    )
+    max_index = np.minimum.reduceat(
+        np.where(y_values == np.repeat(maximum, lengths), positions, count), starts
+    )
+    candidates = np.vstack((starts, min_index, max_index, ends)).T
+    candidates.sort(axis=1)
+    keep = np.ones(candidates.shape, dtype=bool)
+    keep[:, 1:] = candidates[:, 1:] != candidates[:, :-1]
+    per_column = keep.sum(axis=1)
+    point_column = np.repeat(np.arange(starts.size, dtype=np.int64), per_column)
+    indices = candidates[keep]
+    column_last = np.cumsum(per_column) - 1
+    column_first = column_last - per_column + 1
+    return (
+        x_values[indices], y_values[indices], point_column, column_first,
+        column_last, bin_index[starts], minimum, maximum, float(bin_width),
+    )
+
+
+def _jitter_band_series(envelope, px_per_y, min_run=3, trend_radius=3):
+    """Split a reduced envelope into trend line + high-frequency bands.
+
+    Port of EmberProbe's jitterBands(): runs of consecutive noisy columns
+    (>=2px column range with direction reversals) collapse into a translucent
+    min/max band whose line follows a moving-average midpoint. Calm columns,
+    isolated spikes and monotonic edges keep the exact envelope.
+    Returns (line_x, line_y, bands) where bands are (xs, top, bottom) arrays.
+    """
+    (x_arr, y_arr, point_column, column_first, column_last,
+     column_bin, column_min, column_max, bin_width) = envelope
+    columns = column_bin.size
+    if columns < min_run or px_per_y <= 0.0 or y_arr.size < 2:
+        return x_arr, y_arr, []
+    steps = np.sign(np.diff(y_arr))
+    up = np.concatenate(([0], np.cumsum(steps > 0)))
+    down = np.concatenate(([0], np.cumsum(steps < 0)))
+    heights = (column_max - column_min) * px_per_y
+    low_index = np.maximum(0, column_first - 1)
+    high_index = np.minimum(y_arr.size - 1, column_last + 1)
+    has_up = (up[high_index] - up[low_index]) > 0
+    has_down = (down[high_index] - down[low_index]) > 0
+    noisy = (heights >= 2.0) & has_up & has_down
+    if not noisy.any():
+        return x_arr, y_arr, []
+    index = 1
+    while index < columns:
+        if noisy[index] or not noisy[index - 1]:
+            index += 1
+            continue
+        end = index
+        while end < columns and not noisy[end]:
+            end += 1
+        contiguous = (end < columns and noisy[end]
+                      and column_bin[end] - column_bin[index - 1] == end - index + 1)
+        if contiguous and end - index <= 2:
+            noisy[index:end] = True
+        index = max(end, index + 1)
+    in_band = np.zeros(columns, dtype=bool)
+    trend_values = np.zeros(columns, dtype=np.float64)
+    centers = (column_bin.astype(np.float64) + 0.5) * bin_width
+    bands = []
+    index = 0
+    while index < columns:
+        if not noisy[index]:
+            index += 1
+            continue
+        end = index + 1
+        while end < columns and noisy[end] and column_bin[end] == column_bin[end - 1] + 1:
+            end += 1
+        if end - index >= min_run:
+            in_band[index:end] = True
+            midpoints = (column_min[index:end] + column_max[index:end]) * 0.5
+            size = end - index
+            cumulative = np.concatenate(([0.0], np.cumsum(midpoints)))
+            offsets = np.arange(size)
+            left = np.maximum(0, offsets - trend_radius)
+            right = np.minimum(size - 1, offsets + trend_radius)
+            trend_values[index:end] = (
+                (cumulative[right + 1] - cumulative[left]) / (right - left + 1)
+            )
+            bands.append((
+                centers[index:end].copy(),
+                column_max[index:end].copy(),
+                column_min[index:end].copy(),
+            ))
+        index = end
+    if not bands:
+        return x_arr, y_arr, []
+    point_bin = column_bin[point_column]
+    keep = ~in_band[point_column]
+    line_x = x_arr[keep]
+    line_y = y_arr[keep]
+    band_columns = np.flatnonzero(in_band)
+    if band_columns.size:
+        kept_key = (point_column[keep]
+                    + (line_x - point_bin[keep] * bin_width) / bin_width)
+        band_key = band_columns.astype(np.float64) + 0.5
+        keys = np.concatenate((kept_key, band_key))
+        order = np.argsort(keys, kind="stable")
+        line_x = np.concatenate((line_x, centers[band_columns]))[order]
+        line_y = np.concatenate((line_y, trend_values[band_columns]))[order]
+    return line_x, line_y, bands
 
 
 def compute_interval_statistics(values):
@@ -122,6 +412,550 @@ def compute_step_response_metrics(times, values, step_from, step_to):
 
 
 class _WindowPlotMixin:
+    # ---- curve display style (base / gain / line) -----------------------
+    def _curve_display(self, path):
+        settings = getattr(self, "curve_display_settings", None)
+        if not isinstance(settings, dict):
+            settings = {}
+            self.curve_display_settings = settings
+        cached = settings.get(path)
+        if cached is not None:
+            return cached
+        base = str(self.db.get_config(f"curve_base:{path}", "DEC") or "DEC").upper()
+        if base not in ("DEC", "HEX", "BIN"):
+            base = "DEC"
+        try:
+            gain = float(self.db.get_config(f"curve_gain:{path}", "1"))
+            if not math.isfinite(gain) or abs(gain) > 1e12:
+                gain = 1.0
+        except (TypeError, ValueError):
+            gain = 1.0
+        line = str(self.db.get_config(f"curve_line_style:{path}", "solid") or "solid").lower()
+        if line not in ("solid", "dash", "dot"):
+            line = "solid"
+        cached = {"base": base, "gain": gain, "line": line}
+        settings[path] = cached
+        return cached
+
+    def _curve_pen(self, path):
+        style_name = self._curve_display(path)["line"]
+        style = {
+            "solid": Qt.PenStyle.SolidLine,
+            "dash": Qt.PenStyle.DashLine,
+            "dot": Qt.PenStyle.DotLine,
+        }.get(style_name, Qt.PenStyle.SolidLine)
+        pen = QPen(QColor(self._curve_color(path)), CURVE_PEN_WIDTH, style)
+        pen.setCosmetic(True)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        if style_name == "dash":
+            pen.setDashPattern([3.0, 2.0])
+        elif style_name == "dot":
+            pen.setDashPattern([1.0, 1.8])
+        return pen
+
+    def _curve_scaled_value(self, path, raw_value):
+        return float(raw_value) * float(self._curve_display(path)["gain"])
+
+    def _curve_draw_value(self, plot_idx, path, raw_value):
+        scaled = self._curve_scaled_value(path, raw_value)
+        if not getattr(self, "plot_normalize_enabled", False):
+            return scaled
+        bounds = getattr(self, "_plot_normalization_bounds", None)
+        if isinstance(bounds, list) and 0 <= plot_idx < len(bounds):
+            lo, hi = bounds[plot_idx].get(path, (None, None))
+            if lo is not None and hi is not None:
+                if hi > lo:
+                    return (scaled - lo) / (hi - lo)
+                return 0.5
+        return 0.5
+
+    def _curve_value_from_draw(self, plot_idx, path, draw_value):
+        """Recover gain-scaled raw value from a plotted Y coordinate."""
+        value = float(draw_value)
+        if not getattr(self, "plot_normalize_enabled", False):
+            return value
+        bounds = getattr(self, "_plot_normalization_bounds", None)
+        if isinstance(bounds, list) and 0 <= plot_idx < len(bounds):
+            lo, hi = bounds[plot_idx].get(path, (None, None))
+            if lo is not None and hi is not None:
+                if hi > lo:
+                    return float(lo) + value * (float(hi) - float(lo))
+                return float(lo)
+        return value
+
+    def _format_curve_display(self, path, display_value):
+        return _format_display_number(display_value, self._curve_display(path)["base"])
+
+    def set_curve_base(self, path, base):
+        base = str(base or "").upper()
+        if base not in ("DEC", "HEX", "BIN"):
+            return
+        self._curve_display(path)["base"] = base
+        self.db.save_config(f"curve_base:{path}", base)
+        self.hover_last_point = [None, None, None]
+        for overlay in getattr(self, "hover_labels", []):
+            overlay.setVisible(False)
+        for plot_idx in range(3):
+            if self.measurement_points[plot_idx]:
+                self._render_measurement(plot_idx)
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(f"{path} 波形显示进制：{base}")
+
+    def set_curve_gain(self, path, gain):
+        try:
+            value = float(gain)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(value) or abs(value) > 1e12:
+            return False
+        self._curve_display(path)["gain"] = value
+        self.db.save_config(f"curve_gain:{path}", f"{value:g}")
+        self.hover_last_point = [None, None, None]
+        self.clear_measurements()
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(f"{path} 波形临时增益：×{value:g}（原始采样和导出不变）")
+        self.update_plot_canvas(force=True)
+        return True
+
+    def _prompt_curve_gain(self, path):
+        current = float(self._curve_display(path)["gain"])
+        value, ok = QInputDialog.getDouble(
+            self,
+            "波形临时增益",
+            f"{path} 的临时增益倍数（只影响当前波形显示与读数，不改采样和 CSV 导出）：",
+            current,
+            -1e6,
+            1e6,
+            3,
+        )
+        if ok:
+            self.set_curve_gain(path, value)
+
+    def set_curve_line_style(self, path, style):
+        style = str(style or "").lower()
+        if style not in ("solid", "dash", "dot"):
+            return
+        self._curve_display(path)["line"] = style
+        self.db.save_config(f"curve_line_style:{path}", style)
+        pen = self._curve_pen(path)
+        for curves in self.plot_curves_dict:
+            curve = curves.get(path)
+            if curve is not None:
+                curve.setPen(pen)
+        if hasattr(self, "lbl_status_text"):
+            label = dict(CURVE_LINE_STYLES).get(style, style)
+            self.lbl_status_text.setText(f"{path} 曲线线型：{label}")
+
+    # ---- Y fit modes (single/auto, center/full) --------------------------
+    def _ensure_plot_y_modes(self):
+        modes = getattr(self, "plot_y_modes", None)
+        if not isinstance(modes, list) or len(modes) != 3:
+            modes = list(DEFAULT_PLOT_Y_MODES)
+            self.plot_y_modes = modes
+        for idx in range(3):
+            if modes[idx] not in PLOT_Y_MODE_LABELS:
+                modes[idx] = "auto_full"
+        return modes
+
+    def _plot_y_mode(self, plot_idx):
+        return self._ensure_plot_y_modes()[int(plot_idx)]
+
+    def _fit_plot_y_range(self, low, high, center=False):
+        try:
+            low = float(low)
+            high = float(high)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(low) and math.isfinite(high)):
+            return None
+        if high < low:
+            low, high = high, low
+        span = high - low
+        if span <= 0:
+            padding = max(abs(low) * 0.1, 1.0)
+            return low - padding, high + padding
+        if center:
+            middle = (low + high) * 0.5
+            return middle - span, middle + span
+        return self._padded_y_range(low, high)
+
+    def _current_plot_x_range(self, plot_idx):
+        try:
+            ranges = self.plot_widgets[plot_idx].getViewBox().viewRange()
+            return float(ranges[0][0]), float(ranges[0][1])
+        except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+            state = self._plot_view_state(plot_idx)
+            span = max(1.0, float(state.get("span", self.max_display_duration_ms)))
+            if state.get("follow", True):
+                max_x = self._plot_data_max_ms(plot_idx)
+                if max_x is None:
+                    max_x = span
+                return max_x - span, max_x
+            end = state.get("end")
+            max_x = float(end) if end is not None else span
+            return max_x - span, max_x
+
+    def _visible_curve_bounds(self, plot_idx, x0, x1):
+        pw = self.plot_widgets[plot_idx]
+        low = math.inf
+        high = -math.inf
+        for curve in getattr(pw, "_curves", []):
+            if not getattr(curve, "visible", True):
+                continue
+            x = getattr(curve, "x", None)
+            y = getattr(curve, "y", None)
+            if x is None or y is None or len(x) == 0 or len(y) == 0:
+                continue
+            try:
+                x_arr = np.asarray(x, dtype=float)
+                y_arr = np.asarray(y, dtype=float)
+                count = min(x_arr.size, y_arr.size)
+                if count:
+                    x_arr = x_arr[:count]
+                    y_arr = y_arr[:count]
+                    mask = (x_arr >= x0 - 1e-9) & (x_arr <= x1 + 1e-9) & np.isfinite(y_arr)
+                    if mask.any():
+                        low = min(low, float(np.min(y_arr[mask])))
+                        high = max(high, float(np.max(y_arr[mask])))
+                for xs, top, bottom in getattr(curve, "bands", []):
+                    if xs is None or len(xs) == 0:
+                        continue
+                    xs_arr = np.asarray(xs, dtype=float)
+                    band_mask = (xs_arr >= x0 - 1e-9) & (xs_arr <= x1 + 1e-9)
+                    if not band_mask.any():
+                        continue
+                    for values in (top, bottom):
+                        if values is None:
+                            continue
+                        arr = np.asarray(values, dtype=float)
+                        if arr.size != xs_arr.size:
+                            continue
+                        selected = arr[band_mask]
+                        selected = selected[np.isfinite(selected)]
+                        if selected.size:
+                            low = min(low, float(np.min(selected)))
+                            high = max(high, float(np.max(selected)))
+            except (TypeError, ValueError, IndexError, RuntimeError):
+                continue
+        if math.isfinite(low) and math.isfinite(high) and low <= high:
+            return low, high
+        return self._memory_bounds_for_plot(plot_idx, x0, x1)
+
+    def _memory_bounds_for_plot(self, plot_idx, x0, x1):
+        """Fallback fit source for hidden or not-yet-rendered plots."""
+        normalizing = bool(getattr(self, "plot_normalize_enabled", False))
+        samples = []
+        with QMutexLocker(self.buffer_mutex):
+            ch_paths = list(getattr(self, "ch_paths", []))
+            for path in self.plot_active_paths[plot_idx]:
+                try:
+                    channel_idx = ch_paths.index(path)
+                except ValueError:
+                    continue
+                timestamps = self.ch_time_stamps[channel_idx]
+                values = self.ch_buffers[channel_idx]
+                count = min(len(timestamps), len(values))
+                if count <= 0:
+                    continue
+                start = self._plot_find_start(timestamps, x0, count)
+                end = self._plot_find_end(timestamps, x1, count)
+                if end <= start:
+                    continue
+                try:
+                    array = np.asarray(values[start:end], dtype=float).copy()
+                except (TypeError, ValueError):
+                    continue
+                if array.size:
+                    samples.append((path, array))
+        low = math.inf
+        high = -math.inf
+        for path, array in samples:
+            finite = array[np.isfinite(array)]
+            if not finite.size:
+                continue
+            gain = float(self._curve_display(path)["gain"])
+            if abs(gain - 1.0) > 1e-15:
+                finite = finite * gain
+            if normalizing:
+                n_lo = float(np.min(finite))
+                n_hi = float(np.max(finite))
+                if n_hi > n_lo:
+                    finite = (finite - n_lo) / (n_hi - n_lo)
+                else:
+                    finite = np.full(finite.size, 0.5)
+            low = min(low, float(np.min(finite)))
+            high = max(high, float(np.max(finite)))
+        if math.isfinite(low) and math.isfinite(high) and low <= high:
+            return low, high
+        return None
+
+    def _apply_plot_y_range_guarded(self, plot_idx, lower, upper):
+        pw = self.plot_widgets[plot_idx]
+        self._plot_range_guard = getattr(self, "_plot_range_guard", 0) + 1
+        try:
+            if hasattr(pw, "set_auto_y_enabled"):
+                pw.set_auto_y_enabled(False)
+            pw.setYRange(lower, upper, padding=0)
+        finally:
+            self._plot_range_guard = max(0, getattr(self, "_plot_range_guard", 1) - 1)
+
+    def _apply_plot_auto_y_guarded(self, plot_idx, lower, upper, enabled=True):
+        pw = self.plot_widgets[plot_idx]
+        self._plot_range_guard = getattr(self, "_plot_range_guard", 0) + 1
+        try:
+            if hasattr(pw, "set_auto_y_enabled"):
+                pw.set_auto_y_enabled(bool(enabled))
+            pw.set_auto_y_range(lower, upper)
+        finally:
+            self._plot_range_guard = max(0, getattr(self, "_plot_range_guard", 1) - 1)
+
+    def apply_plot_y_adapt(self, plot_idx, center=False, auto=False, record_undo=True, refresh=True):
+        plot_idx = int(plot_idx)
+        if not 0 <= plot_idx < 3 or self.plot_modes[plot_idx] != "time":
+            return False
+        pw = self.plot_widgets[plot_idx]
+        x0, x1 = self._current_plot_x_range(plot_idx)
+        bounds = self._visible_curve_bounds(plot_idx, x0, x1)
+        if bounds is None:
+            return False
+        mode = ("auto_" if auto else "fixed_") + ("center" if center else "full")
+        if record_undo:
+            self._push_plot_undo(
+                plot_idx, snapshot=self._snapshot_plot_view(plot_idx), continuous=False
+            )
+        desired = self._fit_plot_y_range(bounds[0], bounds[1], center=bool(center))
+        if desired is None:
+            return False
+        y_lower, y_upper = desired
+        self._ensure_plot_y_modes()[plot_idx] = mode
+        if auto:
+            self.canvas_fixed_ranges[plot_idx] = None
+            self._apply_plot_auto_y_guarded(plot_idx, y_lower, y_upper, enabled=True)
+        else:
+            self.canvas_fixed_ranges[plot_idx] = (x0, x1, y_lower, y_upper)
+            self._apply_plot_y_range_guarded(plot_idx, y_lower, y_upper)
+        self.active_plot_idx = plot_idx
+        self._clear_plot_view_render_key(plot_idx)
+        self._remember_plot_snapshot(plot_idx)
+        if refresh:
+            self._refresh_plot_status()
+            self.schedule_workspace_save()
+            self.update_plot_canvas(force=True)
+        return True
+
+    # ---- undo stack / snapshots -----------------------------------------
+    def _ensure_plot_undo_state(self):
+        stacks = getattr(self, "plot_undo_stacks", None)
+        if not isinstance(stacks, list) or len(stacks) != 3:
+            stacks = [[], [], []]
+            self.plot_undo_stacks = stacks
+        times = getattr(self, "plot_undo_last_time", None)
+        if not isinstance(times, list) or len(times) != 3:
+            times = [-999.0, -999.0, -999.0]
+            self.plot_undo_last_time = times
+        snapshots = getattr(self, "plot_last_view_snapshots", None)
+        if not isinstance(snapshots, list) or len(snapshots) != 3:
+            snapshots = [None, None, None]
+            self.plot_last_view_snapshots = snapshots
+        return stacks, times, snapshots
+
+    def _snapshot_plot_view(self, plot_idx):
+        pw = self.plot_widgets[plot_idx]
+        state = self._plot_view_state(plot_idx)
+        try:
+            ranges = pw.getViewBox().viewRange()
+            x_range = (float(ranges[0][0]), float(ranges[0][1]))
+            y_range = (float(ranges[1][0]), float(ranges[1][1]))
+        except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+            x_range = None
+            y_range = None
+        return {
+            "view": {
+                "span": max(1.0, float(state.get("span", self.max_display_duration_ms))),
+                "follow": bool(state.get("follow", True)),
+                "end": state.get("end"),
+                "all_history": bool(state.get("all_history", False)),
+            },
+            "x_range": x_range,
+            "y_range": y_range,
+            "fixed": self.canvas_fixed_ranges[plot_idx],
+            "y_mode": self._plot_y_mode(plot_idx),
+            "y_auto": bool(pw.auto_y_enabled()) if hasattr(pw, "auto_y_enabled") else False,
+        }
+
+    def _remember_plot_snapshot(self, plot_idx):
+        _, _, snapshots = self._ensure_plot_undo_state()
+        try:
+            snapshots[plot_idx] = self._snapshot_plot_view(plot_idx)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _push_plot_undo(self, plot_idx, snapshot=None, continuous=False):
+        if getattr(self, "_plot_undo_restoring", False):
+            return
+        stacks, times, snapshots = self._ensure_plot_undo_state()
+        plot_idx = int(plot_idx)
+        if not 0 <= plot_idx < 3:
+            return
+        if snapshot is None:
+            snapshot = snapshots[plot_idx]
+        if snapshot is None:
+            return
+        now = time.monotonic()
+        if continuous and (now - times[plot_idx]) < PLOT_UNDO_GROUP_SECONDS:
+            times[plot_idx] = now
+            return
+        stack = stacks[plot_idx]
+        if not stack or stack[-1] != snapshot:
+            stack.append(snapshot)
+            if len(stack) > PLOT_UNDO_LIMIT:
+                del stack[:-PLOT_UNDO_LIMIT]
+        times[plot_idx] = now if continuous else -999.0
+
+    def _clear_plot_undo(self):
+        stacks, times, _snapshots = self._ensure_plot_undo_state()
+        for idx in range(3):
+            stacks[idx] = []
+            times[idx] = -999.0
+
+    def undo_plot_view(self, plot_idx=None):
+        stacks, _times, _snapshots = self._ensure_plot_undo_state()
+        idx = int(self.active_plot_idx if plot_idx is None else plot_idx)
+        if not 0 <= idx < 3 or not stacks[idx]:
+            if hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setText("撤销：没有可恢复的波形视图")
+            return False
+        snapshot = stacks[idx].pop()
+        times = getattr(self, "plot_undo_last_time", None)
+        if isinstance(times, list) and len(times) == 3:
+            times[idx] = -999.0
+        self._plot_undo_restoring = True
+        try:
+            state = self._plot_view_state(idx)
+            view = snapshot.get("view") or {}
+            state["span"] = max(1.0, float(view.get("span", self.max_display_duration_ms)))
+            state["follow"] = bool(view.get("follow", True))
+            state["end"] = view.get("end")
+            state["all_history"] = bool(view.get("all_history", False))
+            self.canvas_fixed_ranges[idx] = snapshot.get("fixed")
+            self._ensure_plot_y_modes()[idx] = snapshot.get("y_mode", "auto_full")
+            pw = self.plot_widgets[idx]
+            if hasattr(pw, "set_view_ranges"):
+                pw.set_view_ranges(
+                    None,
+                    snapshot.get("y_range"),
+                    snapshot.get("y_auto"),
+                )
+            if state["follow"]:
+                clocks = getattr(self, "_plot_follow_clocks", None)
+                if isinstance(clocks, list) and len(clocks) == 3:
+                    clocks[idx] = None
+            self._clear_plot_view_render_key(idx)
+            self._schedule_plot_history(idx)
+        finally:
+            self._plot_undo_restoring = False
+        self.active_plot_idx = idx
+        self._refresh_plot_status()
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(f"已撤销 CH{idx + 1} 上一视图")
+        self.update_plot_canvas(force=True)
+        self._remember_plot_snapshot(idx)
+        return True
+
+    # ---- normalization ---------------------------------------------------
+    def toggle_plot_normalization(self, checked=None):
+        current = bool(getattr(self, "plot_normalize_enabled", False))
+        enabled = (not current) if checked is None else bool(checked)
+        if enabled == current:
+            button = getattr(self, "btn_normalize", None)
+            if button is not None:
+                button.blockSignals(True)
+                button.setChecked(enabled)
+                button.blockSignals(False)
+            return
+        saved = getattr(self, "_plot_normalize_saved", None)
+        if not isinstance(saved, list) or len(saved) != 3:
+            saved = [None, None, None]
+            self._plot_normalize_saved = saved
+        if enabled:
+            for idx in range(3):
+                pw = self.plot_widgets[idx]
+                try:
+                    y_range = pw.getViewBox().viewRange()[1]
+                    y_range = (float(y_range[0]), float(y_range[1]))
+                except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+                    y_range = (0.0, 1.0)
+                saved[idx] = {
+                    "y_range": y_range,
+                    "y_auto": bool(pw.auto_y_enabled()) if hasattr(pw, "auto_y_enabled") else False,
+                    "mode": self._plot_y_mode(idx),
+                    "fixed": self.canvas_fixed_ranges[idx],
+                }
+                self._ensure_plot_y_modes()[idx] = "auto_full"
+                self.canvas_fixed_ranges[idx] = None
+                if hasattr(pw, "set_auto_y_enabled"):
+                    pw.set_auto_y_enabled(True)
+            self._plot_normalization_bounds = [{}, {}, {}]
+        else:
+            for idx in range(3):
+                item = saved[idx]
+                pw = self.plot_widgets[idx]
+                if isinstance(item, dict):
+                    self._ensure_plot_y_modes()[idx] = item.get("mode", "auto_full")
+                    self.canvas_fixed_ranges[idx] = item.get("fixed")
+                    if hasattr(pw, "set_view_ranges"):
+                        pw.set_view_ranges(None, item.get("y_range"), item.get("y_auto"))
+                else:
+                    self._ensure_plot_y_modes()[idx] = "auto_full"
+                    self.canvas_fixed_ranges[idx] = None
+            self._plot_normalization_bounds = [{}, {}, {}]
+        self.plot_normalize_enabled = enabled
+        button = getattr(self, "btn_normalize", None)
+        if button is not None:
+            button.blockSignals(True)
+            button.setChecked(enabled)
+            button.blockSignals(False)
+        self._clear_plot_undo()
+        self.hover_last_point = [None, None, None]
+        for overlay in getattr(self, "hover_labels", []):
+            overlay.setVisible(False)
+        self.clear_measurements()
+        for idx in range(3):
+            self._clear_plot_view_render_key(idx)
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(
+                "波形显示：已开启归一化（按当前可见范围映射到 0~1）"
+                if enabled else "波形显示：已恢复原始数值"
+            )
+        self._refresh_plot_status()
+        self.schedule_workspace_save()
+        self.update_plot_canvas(force=True)
+
+    def _refresh_plot_status(self):
+        label = getattr(self, "lbl_plot_state", None)
+        if label is None:
+            return
+        idx = int(getattr(self, "active_plot_idx", 0) or 0)
+        if not 0 <= idx < 3:
+            idx = 0
+        state = self._plot_view_state(idx)
+        if getattr(self, "is_frozen", False):
+            view_name = "冻结"
+        elif state.get("follow", True):
+            view_name = "跟随"
+        else:
+            view_name = "历史"
+        parts = [view_name]
+        if getattr(self, "plot_normalize_enabled", False):
+            parts.append("归一化")
+        parts.append(PLOT_Y_MODE_LABELS.get(self._plot_y_mode(idx), "自动全屏"))
+        label.setText(" · ".join(parts))
+        label.setToolTip(
+            f"当前活动视图 CH{idx + 1}。右键波形可切换单次/自动居中或全屏适配；"
+            "Ctrl+Z 撤销上一视图（最多 20 步）。"
+        )
+
     def toggle_freeze(self):
         self.is_frozen = not self.is_frozen
         self.btn_freeze.setChecked(self.is_frozen)
@@ -140,6 +974,10 @@ class _WindowPlotMixin:
                 if self.h_lines[i]: self.h_lines[i].setVisible(False)
                 if self.hover_dots[i]: self.hover_dots[i].setVisible(False)
                 if self.hover_labels[i]: self.hover_labels[i].setVisible(False)
+        self._clear_plot_undo()
+        for idx in range(3):
+            self._remember_plot_snapshot(idx)
+        self._refresh_plot_status()
 
     @staticmethod
     def _padded_y_range(y_min, y_max):
@@ -204,10 +1042,13 @@ class _WindowPlotMixin:
                 candidates = {max(0, min(count - 1, index)), max(0, min(count - 1, index - 1))}
                 for candidate in candidates:
                     x_value = float(timestamps[candidate])
-                    y_value = float(values[candidate])
-                    if not np.isfinite(x_value) or not np.isfinite(y_value):
+                    raw_value = float(values[candidate])
+                    if not np.isfinite(x_value) or not np.isfinite(raw_value):
                         continue
-                    candidates_to_map.append((x_value, y_value, plot_idx, path))
+                    draw_value = self._curve_draw_value(plot_idx, path, raw_value)
+                    if not np.isfinite(draw_value):
+                        continue
+                    candidates_to_map.append((x_value, draw_value, plot_idx, path))
         best = None
         best_distance_sq = float(max_distance) ** 2
         for candidate in candidates_to_map:
@@ -223,24 +1064,75 @@ class _WindowPlotMixin:
         if event.button() != Qt.MouseButton.LeftButton or self.layout_switching:
             return
         if getattr(event, "double", lambda: False)():
-            self.start_canvas_auto_adapt(quiet=True)
+            self.handle_plot_double_click(plot_idx)
             event.accept()
             return
-        if (not self.measurement_mode
-                or self.plot_modes[plot_idx] != "time"):
+        if (self.measurement_mode and self.plot_modes[plot_idx] == "time"):
+            pw = self.plot_widgets[plot_idx]
+            if pw.isHidden() or not pw.isVisible():
+                return
+            point = self._nearest_visible_sample(plot_idx, event.scenePos())
+            if point is None:
+                return
+            points = self.measurement_points[plot_idx]
+            if len(points) >= 2:
+                points.clear()
+            points.append(point)
+            self._render_measurement(plot_idx)
+            event.accept()
             return
-        pw = self.plot_widgets[plot_idx]
-        if pw.isHidden() or not pw.isVisible():
-            return
-        point = self._nearest_visible_sample(plot_idx, event.scenePos())
-        if point is None:
-            return
-        points = self.measurement_points[plot_idx]
-        if len(points) >= 2:
-            points.clear()
-        points.append(point)
-        self._render_measurement(plot_idx)
+        # Pausing stays on Space / the pause button. A single click only moves
+        # the readout crosshair while the chart is already frozen.
+        self.active_plot_idx = int(plot_idx)
+        if self.is_frozen:
+            try:
+                self.handle_plot_mouse_move(event.scenePos(), plot_idx, max_distance=1e9)
+            except Exception:  # noqa: BLE001
+                pass
+            self._refresh_plot_status()
         event.accept()
+
+    def handle_plot_double_click(self, plot_idx):
+        """Double-click: resume live, follow latest samples, then fit visible Y."""
+        if self.layout_switching:
+            return
+        plot_idx = int(plot_idx)
+        if not 0 <= plot_idx < 3:
+            return
+        self.active_plot_idx = plot_idx
+        if self.is_frozen:
+            self.toggle_freeze()
+        targets = [idx for idx in range(3) if self.plot_modes[idx] == "time"]
+        if not targets:
+            return
+        for idx in targets:
+            self._push_plot_undo(
+                idx, snapshot=self._snapshot_plot_view(idx), continuous=False
+            )
+        for idx in targets:
+            state = self._plot_view_state(idx)
+            state["follow"] = True
+            state["end"] = None
+            clocks = getattr(self, "_plot_follow_clocks", None)
+            if isinstance(clocks, list) and len(clocks) == 3:
+                clocks[idx] = None
+            self._clear_plot_view_render_key(idx)
+            self._schedule_plot_history(idx)
+        self.update_plot_canvas(force=True)
+        adapted = 0
+        for idx in targets:
+            if self.apply_plot_y_adapt(
+                idx, center=False, auto=False, record_undo=False, refresh=False
+            ):
+                adapted += 1
+        self._refresh_plot_status()
+        self.schedule_workspace_save()
+        self.update_plot_canvas(force=True)
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(
+                f"已跟随最新并适配 {adapted} 个波形视图"
+                if adapted else "已跟随最新数据"
+            )
 
     def _render_measurement(self, plot_idx):
         points = self.measurement_points[plot_idx]
@@ -257,22 +1149,38 @@ class _WindowPlotMixin:
         dots.setData(x_values, y_values, brush=brushes)
         if len(points) == 1:
             line.setData([], [])
+            point = points[0]
+            value_y = self._curve_value_from_draw(point[2], point[3], point[1])
+            value_text = self._format_curve_display(point[3], value_y)
             self.lbl_measurement_result.setText(
-                f"P1 · CH{points[0][2] + 1}   t {points[0][0]:.2f} ms   y {points[0][1]:.6g}"
+                f"P1 · CH{point[2] + 1}   t {point[0]:.2f} ms   y {value_text}"
             )
-            self.lbl_measurement_result.setToolTip(points[0][3])
+            self.lbl_measurement_result.setToolTip(point[3])
             self._refresh_measurement_detail()
             return
         # Always order the two points left-to-right on the time axis, no matter
         # which one the user clicked first.
         first, second = sorted(points[:2], key=lambda point: float(point[0]))
         delta_x = second[0] - first[0]
-        delta_y = second[1] - first[1]
+        first_value = self._curve_value_from_draw(first[2], first[3], first[1])
+        second_value = self._curve_value_from_draw(second[2], second[3], second[1])
+        delta_y = second_value - first_value
         line.setData([first[0], second[0]], [first[1], second[1]])
+        base_first = self._curve_display(first[3])["base"]
+        base_second = self._curve_display(second[3])["base"]
+        if base_first == base_second:
+            delta_text = _format_display_number(delta_y, base_first)
+            if delta_y >= 0 and not delta_text.startswith(("+", "-")):
+                delta_text = "+" + delta_text
+        else:
+            delta_text = f"{delta_y:+.6g}"
         self.lbl_measurement_result.setText(
-            f"Δt {delta_x:+.2f} ms    ΔY {delta_y:+.6g}"
+            f"Δt {delta_x:+.2f} ms    ΔY {delta_text}"
         )
-        self.lbl_measurement_result.setToolTip(f"P1: {first[3]}\nP2: {second[3]}")
+        self.lbl_measurement_result.setToolTip(
+            f"P1: {first[3]} = {self._format_curve_display(first[3], first_value)}\n"
+            f"P2: {second[3]} = {self._format_curve_display(second[3], second_value)}"
+        )
         self._refresh_measurement_detail()
 
     def _measurement_panel_style(self):
@@ -713,6 +1621,8 @@ class _WindowPlotMixin:
             plot.setLabel('left', '')
         self.fft_summary_items[plot_idx].setVisible(frequency_mode)
         self.fft_harmonic_markers[plot_idx].setVisible(frequency_mode)
+        if frequency_mode and hasattr(plot, "set_time_overview"):
+            plot.set_time_overview(None)
         for overlay in (self.v_lines[plot_idx], self.h_lines[plot_idx],
                         self.hover_dots[plot_idx], self.hover_labels[plot_idx]):
             overlay.setVisible(False)
@@ -727,8 +1637,19 @@ class _WindowPlotMixin:
         self.plot_modes[plot_idx] = mode
         self.hover_last_point[plot_idx] = None
         self.canvas_fixed_ranges[plot_idx] = None
+        self.active_plot_idx = plot_idx
+        self._clear_plot_undo()
         self.fft_last_update[plot_idx] = 0.0
         self.fft_results[plot_idx] = {}
+        if mode == "time":
+            # FFT plotting sets an explicit Y range; restore live Y mode.
+            try:
+                if self._plot_y_mode(plot_idx) in ("auto_full", "auto_center"):
+                    self.plot_widgets[plot_idx].getViewBox().enableAutoRange(
+                        axis=pg.ViewBox.YAxis, enable=True
+                    )
+            except (AttributeError, IndexError):
+                pass
         self._apply_plot_mode_visuals(plot_idx)
         self._save_fft_state()
         self.schedule_workspace_save()
@@ -904,10 +1825,14 @@ class _WindowPlotMixin:
 
         plot = self.plot_widgets[plot_idx]
         curves_map = self.plot_curves_dict[plot_idx]
+        for curve in curves_map.values():
+            if hasattr(curve, "set_bands"):
+                curve.set_bands([])
         for path in list(curves_map):
             if path not in self.plot_active_paths[plot_idx]:
                 self.plot_legends[plot_idx].removeItem(path)
                 plot.removeItem(curves_map.pop(path))
+                self._remove_plot_band(plot_idx, path)
         results = {}
         waiting = []
         all_y = []
@@ -932,11 +1857,11 @@ class _WindowPlotMixin:
             visible = frequencies <= display_max
             x_values, y_values = frequencies[visible], display_values[visible]
             if path not in curves_map:
-                pen = QPen(QColor(self._curve_color(path)), 1.7)
-                pen.setCosmetic(True)
-                curves_map[path] = plot.plot(pen=pen, antialias=True, name=path)
+                curves_map[path] = _create_plot_curve(plot, self._curve_pen(path), name=path)
                 curves_map[path].setClipToView(True)
             curves_map[path].setData(x_values, y_values)
+            if hasattr(curves_map[path], "set_bands"):
+                curves_map[path].set_bands([])
             all_y.append(y_values)
             for harmonic in result["harmonics"]:
                 if harmonic["frequency_hz"] > display_max:
@@ -1019,49 +1944,456 @@ class _WindowPlotMixin:
         self.plot_legends[plot_idx].setOffset(offsets[corner])
         self.plot_legend_corners[plot_idx] = corner
 
+    def _plot_view_state(self, plot_idx):
+        states = getattr(self, "plot_view_states", None)
+        default_span = float(getattr(self, "max_display_duration_ms", 5000.0))
+        if not isinstance(states, list) or len(states) != 3:
+            states = [{"span": default_span, "follow": True, "end": None,
+                       "all_history": False} for _ in range(3)]
+            self.plot_view_states = states
+        state = states[plot_idx]
+        state.setdefault("span", default_span)
+        state.setdefault("follow", True)
+        state.setdefault("end", None)
+        state.setdefault("all_history", False)
+        return state
+
+    def _reset_plot_view_states(self):
+        states = getattr(self, "plot_view_states", None)
+        if isinstance(states, list) and len(states) == 3:
+            for state in states:
+                state["span"] = float(self.max_display_duration_ms)
+                state["follow"] = True
+                state["all_history"] = False
+                state["end"] = None
+        clocks = getattr(self, "_plot_follow_clocks", None)
+        if isinstance(clocks, list):
+            for idx in range(len(clocks)):
+                clocks[idx] = None
+
+    def _plot_history_state(self, plot_idx):
+        states = getattr(self, "plot_history_states", None)
+        if not isinstance(states, list) or len(states) != 3:
+            states = [{
+                "paths": (), "bounds": None, "data": {},
+                "pending_id": 0, "pending_key": None, "scheduled_key": None,
+                "pending_paths": (), "pending_bounds": None, "error": "",
+            } for _ in range(3)]
+            self.plot_history_states = states
+        return states[plot_idx]
+
+    def _invalidate_plot_history(self, stop_timers=True):
+        if stop_timers:
+            timers = getattr(self, "_plot_history_timers", None)
+            if isinstance(timers, list):
+                for timer in timers:
+                    timer.stop()
+        self.plot_history_states = None
+
+    def _plot_history_timers_list(self):
+        timers = getattr(self, "_plot_history_timers", None)
+        if not isinstance(timers, list) or len(timers) != 3:
+            timers = []
+            for idx in range(3):
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(120)
+                timer.timeout.connect(lambda i=idx: self._request_plot_history(i))
+                timers.append(timer)
+            self._plot_history_timers = timers
+        return timers
+
+    def _schedule_plot_history(self, plot_idx, key=None):
+        state = self._plot_history_state(plot_idx)
+        if key is None:
+            key = state.get("scheduled_key") or state.get("pending_key") or True
+        if state.get("pending_key") == key or state.get("scheduled_key") == key:
+            return
+        state["scheduled_key"] = key
+        self._plot_history_timers_list()[plot_idx].start()
+
+    def _clear_plot_view_render_key(self, plot_idx):
+        keys = getattr(self, "_plot_render_keys", None)
+        if isinstance(keys, list) and len(keys) == 3:
+            keys[plot_idx] = None
+
+    def _plot_data_max_ms(self, plot_idx):
+        for path in self.plot_active_paths[plot_idx]:
+            try:
+                index = self.ch_paths.index(path)
+            except ValueError:
+                continue
+            stamps = self.ch_time_stamps[index]
+            if stamps:
+                return float(stamps[-1])
+        return None
+
+    @staticmethod
+    def _history_query_bounds(need_start, need_end, span):
+        bucket = max(1000.0, 2.0 ** math.floor(math.log2(max(float(span), 1.0))))
+        start = max(0.0, math.floor(max(0.0, need_start) / bucket) * bucket)
+        end = math.ceil(max(need_end, need_start) / bucket) * bucket
+        end = max(end, need_end)
+        return start, end
+
+    @staticmethod
+    def _history_need_range(min_x, max_x, follow_live, mem_first):
+        if follow_live and mem_first is None:
+            return None
+        view_start = max(min_x, 0.0)
+        view_end = max_x
+        if view_end <= view_start:
+            return None
+        if mem_first is None:
+            return (view_start, view_end) if not follow_live else None
+        hist_end = min(view_end, float(mem_first))
+        if hist_end - view_start <= 0.5:
+            return None
+        return view_start, hist_end
+
+    def _plot_current_view_range(self, plot_idx):
+        view = self._plot_view_state(plot_idx)
+        default_span = float(self.max_display_duration_ms)
+        follow_live = bool(view.get("follow", True))
+        if follow_live:
+            data_max_ms = self._plot_data_max_ms(plot_idx)
+            if view.get("all_history"):
+                max_x = (data_max_ms if data_max_ms is not None
+                         else (time.time() - self.start_time) * 1000.0)
+                return 0.0, max_x, max(max_x, 1.0), True, data_max_ms
+            span = max(1.0, float(view.get("span", default_span)))
+            clocks = getattr(self, "_plot_follow_clocks", None)
+            edge = None
+            if (isinstance(clocks, list) and len(clocks) == 3
+                    and isinstance(clocks[plot_idx], dict)):
+                edge = clocks[plot_idx].get("edge")
+            if edge is None:
+                edge = (data_max_ms if data_max_ms is not None
+                        else (time.time() - self.start_time) * 1000.0)
+            max_x = float(edge)
+            return max_x - span, max_x, span, True, data_max_ms
+        span = max(1.0, float(view.get("span", default_span)))
+        end = view.get("end")
+        max_x = float(end) if end is not None else span
+        return max_x - span, max_x, span, False, None
+
+    def _combine_plot_series(self, path, t_data, v_data, count, min_x, max_x,
+                             follow_live, mem_first, history_state):
+        history_part = None
+        cached = history_state.get("data") if isinstance(history_state, dict) else None
+        bounds = history_state.get("bounds") if isinstance(history_state, dict) else None
+        if isinstance(cached, dict) and path in cached:
+            entry = cached[path]
+            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                hx = entry[0]
+                hy = entry[1]
+                if hx is not None and hy is not None and len(hx) and len(hy):
+                    use_start = max(min_x, 0.0)
+                    use_end = max_x
+                    if bounds is not None:
+                        use_start = max(use_start, float(bounds[0]))
+                        use_end = min(use_end, float(bounds[1]))
+                    if mem_first is not None:
+                        use_end = min(use_end, float(mem_first))
+                    if use_end > use_start:
+                        lo = int(np.searchsorted(hx, use_start, side="left"))
+                        hi = int(np.searchsorted(hx, use_end, side="right"))
+                        if lo > 0:
+                            lo -= 1
+                        if hi > lo:
+                            history_part = (hx[lo:hi], hy[lo:hi])
+        mem_part = None
+        if count > 0:
+            mem_start = min_x
+            if history_part is not None and mem_first is not None:
+                mem_start = max(min_x, float(mem_first))
+            start_idx = self._plot_find_start(t_data, mem_start, count)
+            end_idx = count if follow_live else self._plot_find_end(t_data, max_x, count)
+            if end_idx > start_idx:
+                mem_part = self._plot_data_view(t_data, v_data, start_idx, end_idx)
+        if history_part is not None and mem_part is not None and mem_part[0] is not None:
+            mem_x, mem_y = mem_part
+            if len(mem_x) > 120_000:
+                reduced = _plot_envelope(mem_x, mem_y, 4096, fast=True)
+                if reduced is not None:
+                    mem_x, mem_y = reduced[0], reduced[1]
+            return (np.concatenate((history_part[0], mem_x)),
+                    np.concatenate((history_part[1], mem_y)))
+        if history_part is not None:
+            return history_part
+        if mem_part is not None and mem_part[0] is not None:
+            return mem_part
+        return None, None
+
+    def _request_plot_history(self, plot_idx):
+        if self.layout_switching:
+            return
+        hstate = self._plot_history_state(plot_idx)
+        min_x, max_x, span, follow_live, _data_max = self._plot_current_view_range(plot_idx)
+        query_paths = []
+        need_start = None
+        need_end = None
+        ch_paths = self.ch_paths
+        for path in self.plot_active_paths[plot_idx]:
+            if path not in ch_paths:
+                continue
+            query_paths.append(path)
+            channel_idx = ch_paths.index(path)
+            stamps = self.ch_time_stamps[channel_idx]
+            values = self.ch_buffers[channel_idx]
+            count = min(len(stamps), len(values))
+            mem_first = float(stamps[0]) if count > 0 else None
+            need = self._history_need_range(min_x, max_x, follow_live, mem_first)
+            if need is None:
+                continue
+            if need_start is None or need[0] < need_start:
+                need_start = need[0]
+            if need_end is None or need[1] > need_end:
+                need_end = need[1]
+        if not query_paths or need_start is None:
+            hstate["scheduled_key"] = None
+            return
+        q_start, q_end = self._history_query_bounds(need_start, need_end, span)
+        paths_tuple = tuple(query_paths)
+        bounds = hstate.get("bounds")
+        if (hstate.get("paths") == paths_tuple and bounds is not None
+                and bounds[0] <= need_start + 1e-6 and bounds[1] >= need_end - 1e-6):
+            hstate["scheduled_key"] = None
+            return
+        key = (paths_tuple, round(q_start, 3), round(q_end, 3))
+        if hstate.get("pending_key") == key:
+            return
+        counter = int(getattr(self, "_plot_history_request_counter", 0)) + 1
+        self._plot_history_request_counter = counter
+        worker = HistoryQueryWorker(
+            self.db.path, self.db.active_profile_id, getattr(self, "history_session_id", ""),
+            query_paths, q_start, q_end, 4096, counter,
+        )
+        try:
+            worker.setParent(self)
+        except (RuntimeError, TypeError):
+            pass
+        worker.result_ready.connect(self._plot_history_finished)
+        workers = getattr(self, "_history_query_workers", None)
+        if not isinstance(workers, set):
+            workers = set()
+            self._history_query_workers = workers
+        workers.add(worker)
+
+        def _cleanup(source=worker):
+            if source in workers:
+                workers.discard(source)
+            source.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        hstate["pending_id"] = counter
+        hstate["pending_key"] = key
+        hstate["pending_paths"] = paths_tuple
+        hstate["pending_bounds"] = (q_start, q_end)
+        hstate["scheduled_key"] = None
+        hstate["error"] = ""
+        worker.start()
+
+    def _plot_history_finished(self, request_id, data, error):
+        states = getattr(self, "plot_history_states", None)
+        if not isinstance(states, list) or len(states) != 3:
+            return
+        for plot_idx, state in enumerate(states):
+            if state.get("pending_id") != request_id:
+                continue
+            state["pending_id"] = 0
+            state["pending_key"] = None
+            state["scheduled_key"] = None
+            if error:
+                state["error"] = str(error)
+                break
+            state["error"] = ""
+            state["paths"] = state.get("pending_paths", ())
+            state["bounds"] = state.get("pending_bounds")
+            state["data"] = data if isinstance(data, dict) else {}
+            self._clear_plot_view_render_key(plot_idx)
+            QTimer.singleShot(0, self._refresh_plot_after_history)
+            break
+
+    def _refresh_plot_after_history(self):
+        if self.layout_switching:
+            return
+        try:
+            self.update_plot_canvas(force=bool(self.is_frozen))
+        except Exception:
+            pass
+
+    def _handle_plot_range_changed(self, plot_idx):
+        if getattr(self, "_plot_range_guard", 0) > 0 or self.layout_switching:
+            return
+        if plot_idx >= len(self.plot_modes) or self.plot_modes[plot_idx] == "fft":
+            return
+        pw = self.plot_widgets[plot_idx]
+        try:
+            view_box = pw.getViewBox()
+            ranges = view_box.viewRange()
+            x_range = ranges[0]
+            y_range = ranges[1]
+        except (AttributeError, IndexError, RuntimeError):
+            return
+        x0, x1 = float(x_range[0]), float(x_range[1])
+        y0, y1 = float(y_range[0]), float(y_range[1])
+        if not (math.isfinite(x0) and math.isfinite(x1)) or x1 <= x0:
+            return
+        if not (math.isfinite(y0) and math.isfinite(y1)) or y1 <= y0:
+            return
+        programmatic = getattr(self, "_plot_programmatic_x", None)
+        if (not isinstance(programmatic, list) or len(programmatic) != 3
+                or programmatic[plot_idx] is None):
+            return
+        last0, last1 = programmatic[plot_idx]
+        tolerance = max(1e-6, abs(last1 - last0) * 0.01)
+        x_changed = not (abs(x0 - last0) <= tolerance and abs(x1 - last1) <= tolerance)
+        stacks, _times, snapshots = self._ensure_plot_undo_state()
+        last_snapshot = snapshots[plot_idx]
+        previous_y = last_snapshot.get("y_range") if isinstance(last_snapshot, dict) else None
+        y_changed = False
+        if previous_y is not None:
+            try:
+                old0, old1 = float(previous_y[0]), float(previous_y[1])
+                y_tolerance = max(1e-9, abs(old1 - old0) * 1e-4)
+                y_changed = abs(y0 - old0) > y_tolerance or abs(y1 - old1) > y_tolerance
+            except (TypeError, ValueError):
+                y_changed = True
+        if not x_changed and not y_changed:
+            return
+        self.active_plot_idx = plot_idx
+        if isinstance(last_snapshot, dict):
+            self._push_plot_undo(plot_idx, snapshot=last_snapshot, continuous=True)
+        state = self._plot_view_state(plot_idx)
+        if x_changed:
+            was_following = bool(state.get("follow", True))
+            span = max(1.0, x1 - x0)
+            state["span"] = span
+            state["end"] = x1
+            state["all_history"] = False
+            data_max = self._plot_data_max_ms(plot_idx)
+            if data_max is not None:
+                width = max(1.0, float(view_box.width() or pw.width()))
+                follow_tolerance = span * 8.0 / width
+                # Dragging past the newest sample should re-attach to live
+                # follow instead of parking on empty space.
+                state["follow"] = (data_max - x1) <= follow_tolerance
+                if state["follow"]:
+                    state["end"] = data_max
+            else:
+                state["follow"] = False
+            if isinstance(programmatic, list) and len(programmatic) == 3:
+                programmatic[plot_idx] = (x0, x1)
+            if state["follow"] and not was_following:
+                clocks = getattr(self, "_plot_follow_clocks", None)
+                if isinstance(clocks, list) and len(clocks) == 3:
+                    clocks[plot_idx] = None
+        if y_changed:
+            # Manual Y zoom/pan switches the view to free Y; X-only gestures
+            # keep the active auto/fixed Y mode.
+            self._ensure_plot_y_modes()[plot_idx] = "free"
+            self.canvas_fixed_ranges[plot_idx] = None
+            if hasattr(pw, "set_auto_y_enabled"):
+                pw.set_auto_y_enabled(False)
+        self._clear_plot_view_render_key(plot_idx)
+        self._remember_plot_snapshot(plot_idx)
+        self._refresh_plot_status()
+        if x_changed:
+            self._schedule_plot_history(plot_idx)
+            QTimer.singleShot(0, lambda idx=plot_idx: self._refresh_plot_after_user_view(idx))
+
+    def _refresh_plot_after_user_view(self, plot_idx):
+        if self.layout_switching:
+            return
+        try:
+            self.update_plot_canvas(force=bool(self.is_frozen))
+        except Exception:
+            pass
+
+    def set_plot_time_window(self, plot_idx, seconds):
+        if not 0 <= int(plot_idx) < 3:
+            return
+        self._push_plot_undo(
+            plot_idx, snapshot=self._snapshot_plot_view(plot_idx), continuous=False
+        )
+        state = self._plot_view_state(plot_idx)
+        if int(seconds) <= 0:
+            state["all_history"] = True
+            state["span"] = float(getattr(self, "max_display_duration_ms", 5000.0))
+        else:
+            state["all_history"] = False
+            state["span"] = float(seconds) * 1000.0
+        state["follow"] = True
+        state["end"] = None
+        self.active_plot_idx = int(plot_idx)
+        clocks = getattr(self, "_plot_follow_clocks", None)
+        if isinstance(clocks, list) and len(clocks) == 3:
+            clocks[plot_idx] = None
+        self._clear_plot_view_render_key(plot_idx)
+        self._schedule_plot_history(plot_idx)
+        self._refresh_plot_status()
+        self.update_plot_canvas(force=True)
+        self._remember_plot_snapshot(plot_idx)
+
+    def follow_latest_plot(self, plot_idx):
+        if not 0 <= int(plot_idx) < 3:
+            return
+        self._push_plot_undo(
+            plot_idx, snapshot=self._snapshot_plot_view(plot_idx), continuous=False
+        )
+        state = self._plot_view_state(plot_idx)
+        state["follow"] = True
+        state["end"] = None
+        self.active_plot_idx = int(plot_idx)
+        clocks = getattr(self, "_plot_follow_clocks", None)
+        if isinstance(clocks, list) and len(clocks) == 3:
+            clocks[plot_idx] = None
+        self._clear_plot_view_render_key(plot_idx)
+        self._schedule_plot_history(plot_idx)
+        self._refresh_plot_status()
+        self.update_plot_canvas(force=True)
+        self._remember_plot_snapshot(plot_idx)
+
+    def follow_latest_from_overview(self, plot_idx):
+        """Double-click on the bottom time overview bar: jump to latest data."""
+        plot_idx = int(plot_idx)
+        if not 0 <= plot_idx < 3 or self.layout_switching:
+            return
+        if self.plot_modes[plot_idx] != "time":
+            return
+        self.active_plot_idx = plot_idx
+        self.follow_latest_plot(plot_idx)
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(f"CH{plot_idx + 1} 已跟随最新数据")
+
     def finish_canvas_auto_adapt(self):
         adapted = 0
-        with QMutexLocker(self.buffer_mutex):
-            for plot_idx in range(3):
-                if self.plot_modes[plot_idx] == "fft":
-                    continue
-                x_values, y_values = [], []
-                for path in self.plot_active_paths[plot_idx]:
-                    try: channel_idx = self.ch_paths.index(path)
-                    except ValueError: continue
-                    timestamps = self.ch_time_stamps[channel_idx]
-                    values = self.ch_buffers[channel_idx]
-                    if not timestamps or not values: continue
-                    count = min(len(timestamps), len(values))
-                    newest_x = timestamps[count - 1]
-                    first = bisect.bisect_left(timestamps, newest_x - self.max_display_duration_ms)
-                    if first >= count: continue
-                    x_arr = np.asarray(timestamps[first:count], dtype=float)
-                    y_arr = np.asarray(values[first:count], dtype=float)
-                    finite = np.isfinite(x_arr) & np.isfinite(y_arr)
-                    if finite.any():
-                        x_values.append(x_arr[finite])
-                        y_values.append(y_arr[finite])
-                if not x_values: continue
-                all_x, all_y = np.concatenate(x_values), np.concatenate(y_values)
-                x_upper = float(np.max(all_x))
-                x_lower = x_upper - self.max_display_duration_ms
-                y_min, y_max = float(np.min(all_y)), float(np.max(all_y))
-                y_lower, y_upper = self._padded_y_range(y_min, y_max)
-                self.canvas_fixed_ranges[plot_idx] = (x_lower, x_upper, y_lower, y_upper)
-                self._place_plot_legend_away_from_data(
-                    plot_idx, all_x, all_y, (x_lower, x_upper), (y_lower, y_upper)
-                )
-                self.plot_widgets[plot_idx].setXRange(x_lower, x_upper, padding=0)
-                self.plot_widgets[plot_idx].setYRange(y_lower, y_upper, padding=0)
+        for plot_idx in range(3):
+            if self.plot_modes[plot_idx] != "time":
+                continue
+            if self.apply_plot_y_adapt(
+                plot_idx, center=False, auto=False, record_undo=True, refresh=False
+            ):
                 adapted += 1
         if adapted:
-            self.lbl_status_text.setText(f"已适配 {adapted} 个波形视图")
-        else:
+            self._refresh_plot_status()
+            self.schedule_workspace_save()
+            if hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setText(f"已适配 {adapted} 个波形视图")
+            self.update_plot_canvas(force=True)
+        elif hasattr(self, "lbl_status_text"):
             self.lbl_status_text.setText("暂无有效波形数据，稍后再试")
 
     def reset_canvas_adapt_ranges(self):
         self.canvas_fixed_ranges = [None, None, None]
+        self._plot_normalization_bounds = [{}, {}, {}]
+        self._reset_plot_view_states()
+        self._invalidate_plot_history()
+        self._clear_plot_undo()
+        keys = getattr(self, "_plot_render_keys", None)
+        if isinstance(keys, list) and len(keys) == 3:
+            keys[:] = [None, None, None]
         for plot_idx, plot_widget in enumerate(getattr(self, 'plot_widgets', [])):
             if self.plot_modes[plot_idx] == "fft":
                 continue
@@ -1069,109 +2401,432 @@ class _WindowPlotMixin:
             except Exception: pass
 
     @staticmethod
-    def _display_plot_data(timestamps, values, start_idx, max_points=4000):
-        """Return peak-preserving display data with a bounded render cost."""
-        x_values = np.asarray(timestamps[start_idx:], dtype=np.float64)
-        y_values = np.asarray(values[start_idx:], dtype=np.float64)
-        count = min(x_values.size, y_values.size)
-        if count == 0:
-            return x_values[:0], y_values[:0]
-        x_values, y_values = x_values[:count], y_values[:count]
-        finite = np.isfinite(x_values) & np.isfinite(y_values)
-        if not finite.all():
-            x_values, y_values = x_values[finite], y_values[finite]
-            count = x_values.size
-        if count <= max_points:
-            return x_values, y_values
+    def _plot_data_view(timestamps, values, start_idx, stop=None):
+        count = min(len(timestamps), len(values))
+        if stop is not None:
+            count = min(count, max(0, int(stop)))
+        if start_idx >= count:
+            return None, None
+        if isinstance(timestamps, SampleBuffer) and isinstance(values, SampleBuffer):
+            return timestamps.view_slice(start_idx, count), values.view_slice(start_idx, count)
+        return (
+            np.asarray(timestamps[start_idx:count], dtype=np.float64),
+            np.asarray(values[start_idx:count], dtype=np.float64),
+        )
 
-        bucket_count = max(1, max_points // 2)
-        step = max(1, int(np.ceil(count / bucket_count)))
-        group_count = int(np.ceil(count / step))
-        padded_count = group_count * step
-        padded = np.pad(y_values, (0, padded_count - count), mode="edge")
-        grouped = padded.reshape(group_count, step)
-        base = np.arange(group_count, dtype=np.int64) * step
-        minimum = base + np.argmin(grouped, axis=1)
-        maximum = base + np.argmax(grouped, axis=1)
-        indices = np.column_stack((np.minimum(minimum, maximum),
-                                   np.maximum(minimum, maximum))).ravel()
-        indices = indices[indices < count]
-        return x_values[indices], y_values[indices]
+    @staticmethod
+    def _plot_find_start(timestamps, value, count):
+        if isinstance(timestamps, SampleBuffer):
+            return min(int(timestamps.searchsorted(value)), count)
+        return bisect.bisect_left(timestamps, value, 0, count)
+
+    @staticmethod
+    def _plot_find_end(timestamps, value, count):
+        if isinstance(timestamps, SampleBuffer):
+            view = timestamps.view_slice(0, count)
+            return min(int(np.searchsorted(view, value, side="right")), count)
+        return bisect.bisect_right(timestamps, value, 0, count)
+
+    @staticmethod
+    def _downsample_plot_arrays(x_values, y_values, max_points=4000):
+        """Return peak-preserving display data with a bounded render cost.
+
+        Bins use an absolute power-of-two time grid (same idea as EmberProbe's
+        ``columnBin``) so the reduced envelope does not shimmer while the live
+        window scrolls; each bin keeps its first, minimum, maximum and last
+        sample, mirroring ``envelopeIndices``.
+        """
+        envelope = _plot_envelope(x_values, y_values, max_points)
+        if envelope is None:
+            return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
+        return envelope[0], envelope[1]
+
+    def _plot_band_items(self, plot_idx):
+        band_dict = getattr(self, "plot_band_dict", None)
+        if not isinstance(band_dict, list) or len(band_dict) != 3:
+            band_dict = [{}, {}, {}]
+            self.plot_band_dict = band_dict
+        return band_dict[plot_idx]
+
+    def _remove_plot_band(self, plot_idx, path):
+        curves = getattr(self, "plot_curves_dict", None)
+        if not isinstance(curves, list) or plot_idx >= len(curves):
+            return
+        curve = curves[plot_idx].get(path)
+        if curve is not None and hasattr(curve, "set_bands"):
+            curve.set_bands([])
+
+    def _clear_plot_bands(self, plot_idx):
+        curves = getattr(self, "plot_curves_dict", None)
+        if not isinstance(curves, list) or plot_idx >= len(curves):
+            return
+        for curve in curves[plot_idx].values():
+            if hasattr(curve, "set_bands"):
+                curve.set_bands([])
+
+    def _update_plot_band(self, plot_idx, pw, path, bands, band_items):
+        curve = self.plot_curves_dict[plot_idx].get(path)
+        if curve is not None and hasattr(curve, "set_bands"):
+            curve.set_bands(bands)
+
+    @classmethod
+    def _display_plot_data(cls, timestamps, values, start_idx, max_points=4000):
+        """Return peak-preserving display data with a bounded render cost."""
+        x_values, y_values = cls._plot_data_view(timestamps, values, start_idx)
+        if x_values is None:
+            return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
+        return cls._downsample_plot_arrays(x_values, y_values, max_points)
+
+    def _install_plot_paint_probes(self):
+        probe = _PlotPaintProbe(self)
+        self._plot_paint_probe = probe
+        for pw in self.plot_widgets:
+            pw.viewport().installEventFilter(probe)
+
+    def _follow_plot_edge(self, plot_idx, data_max_ms, now_s):
+        """Return the smooth-follow right edge for one live plot.
+
+        Port of EmberProbe's follow clock: the view edge trails the newest
+        committed sample by about one commit interval and keeps advancing at
+        real-time speed between sample bursts, so the trace glides instead of
+        jumping one sample spacing per frame. It never passes the newest
+        sample and settles once sampling stops.
+        """
+        clocks = getattr(self, "_plot_follow_clocks", None)
+        if not isinstance(clocks, list) or len(clocks) != 3:
+            clocks = [None, None, None]
+            self._plot_follow_clocks = clocks
+        if data_max_ms is None:
+            clocks[plot_idx] = None
+            return None
+        data_max_ms = float(data_max_ms)
+        clock = clocks[plot_idx]
+        if clock is None or data_max_ms < clock["data_max"] - 1e-6:
+            clock = {"edge": data_max_ms, "data_max": data_max_ms,
+                     "committed": now_s, "last": now_s, "interval": 0.08}
+            clocks[plot_idx] = clock
+            return clock["edge"]
+        elapsed = max(0.0, now_s - clock["last"])
+        if elapsed > 0.5:
+            # Resumed after a freeze/pause: restart the clock at live data.
+            clock.update(edge=data_max_ms, data_max=data_max_ms,
+                         committed=now_s, last=now_s, interval=0.08)
+            return clock["edge"]
+        if data_max_ms > clock["data_max"] + 1e-9:
+            commit_gap = max(0.0, now_s - clock["committed"])
+            if commit_gap <= 2.0:
+                clock["interval"] += 0.2 * (commit_gap - clock["interval"])
+            else:
+                clock["interval"] = 0.08
+            clock["committed"] = now_s
+            clock["data_max"] = data_max_ms
+        data_max = clock["data_max"]
+        edge = clock["edge"]
+        target = (data_max - clock["interval"] * 1000.0 - 16.0
+                  + max(0.0, now_s - clock["committed"]) * 1000.0)
+        rate = max(0.9, min(1.1, 1.0 + (target - edge) / 1000.0))
+        clock["edge"] = edge = max(edge, min(data_max, edge + elapsed * 1000.0 * rate))
+        clock["last"] = now_s
+        return edge
 
     def update_plot_canvas(self, force=False):
-        if (self.is_frozen and not force) or self.layout_switching: return
+        if (self.is_frozen and not force) or self.layout_switching:
+            if self.is_frozen and not force and not self.layout_switching:
+                self._plot_last_tick = time.perf_counter()
+            return
+        frame_start = time.perf_counter()
+        timer = getattr(self, "timer_plot", None)
+        previous_tick = getattr(self, "_plot_last_tick", None)
+        self._plot_last_tick = frame_start
         layout_id = self.current_layout_id
         for plot_idx in range(3):
             visible = plot_idx == 0 or (plot_idx == 1 and layout_id >= 2) or (plot_idx == 2 and layout_id >= 3)
             if visible and self.plot_modes[plot_idx] == "fft":
                 self._update_fft_plot(plot_idx)
-        locker = QMutexLocker(self.buffer_mutex)
-        for i in range(3):
-            if self.plot_modes[i] == "fft":
-                continue
-            active_paths = self.plot_active_paths[i]
-            curves_map = self.plot_curves_dict[i]
-            ch_idx = next(
-                (self.ch_paths.index(path) for path in active_paths if path in self.ch_paths),
-                -1,
-            )
 
-            pw = self.plot_widgets[i]
-            self.plot_legends[i].setVisible(bool(active_paths))
-            if i >= 1 and layout_id < 2: continue
-            if i == 2 and layout_id < 3: continue
-            if pw.isHidden() or not pw.isVisible() or pw.width() <= 20 or pw.height() <= 20: continue
-                
-            try:  
-                if not pw.getPlotItem().scene(): continue
+        render_keys = getattr(self, "_plot_render_keys", None)
+        if not isinstance(render_keys, list) or len(render_keys) != 3:
+            render_keys = [None, None, None]
+            self._plot_render_keys = render_keys
+
+        snapshots = []
+        with QMutexLocker(self.buffer_mutex):
+            for i in range(3):
+                if self.plot_modes[i] == "fft":
+                    continue
+                active_paths = list(self.plot_active_paths[i])
+                self.plot_legends[i].setVisible(bool(active_paths))
+                if i >= 1 and layout_id < 2:
+                    continue
+                if i == 2 and layout_id < 3:
+                    continue
+                pw = self.plot_widgets[i]
+                if pw.isHidden() or not pw.isVisible() or pw.width() <= 20 or pw.height() <= 20:
+                    continue
+                try:
+                    if not pw.getPlotItem().scene():
+                        continue
+                except Exception:
+                    continue
                 fixed_range = self.canvas_fixed_ranges[i]
-                if fixed_range is not None:
-                    # Keep the adapted X span, but anchor it to the newest
-                    # sample so the time axis continues scrolling.
-                    x_span = max(fixed_range[1] - fixed_range[0], 1.0)
-                    if ch_idx != -1 and self.ch_time_stamps[ch_idx]:
-                        max_x = self.ch_time_stamps[ch_idx][-1]
-                    else:
+                ch_paths = self.ch_paths
+                ch_index_by_path = {path: index for index, path in enumerate(ch_paths)}
+                ch_idx = next((ch_index_by_path[path] for path in active_paths
+                               if path in ch_index_by_path), -1)
+                view_state = self._plot_view_state(i)
+                follow_live = bool(view_state.get("follow", True))
+                x_span = max(1.0, float(view_state.get("span", self.max_display_duration_ms)))
+                data_max_ms = None
+                if ch_idx != -1 and self.ch_time_stamps[ch_idx]:
+                    data_max_ms = self.ch_time_stamps[ch_idx][-1]
+                if follow_live:
+                    edge_ms = self._follow_plot_edge(i, data_max_ms, frame_start)
+                    if view_state.get("all_history"):
+                        max_x = (edge_ms if edge_ms is not None
+                                 else (time.time() - self.start_time) * 1000.0)
+                        min_x = 0.0
+                        x_span = max(max_x, 1.0)
+                    elif edge_ms is None:
+                        # No waveform data yet: keep the empty axis scrolling.
                         max_x = (time.time() - self.start_time) * 1000.0
-                    min_x = max_x - x_span
-                    pw.setXRange(min_x, max_x, padding=0)
-                elif ch_idx != -1 and self.ch_time_stamps[ch_idx]:
-                    max_x = self.ch_time_stamps[ch_idx][-1]  
-                    min_x = max_x - self.max_display_duration_ms
-                    pw.setXRange(min_x, max_x, padding=0)
+                        min_x = max_x - x_span
+                    else:
+                        max_x = edge_ms
+                        min_x = max_x - x_span
                 else:
-                    now_rel_time = (time.time() - self.start_time) * 1000.0
-                    min_x = now_rel_time - self.max_display_duration_ms
-                    pw.setXRange(min_x, now_rel_time, padding=0)
-                
-                curr_keys = list(curves_map.keys())
-                for pk in curr_keys:
+                    end = view_state.get("end")
+                    max_x = float(end) if end is not None else x_span
+                    min_x = max_x - x_span
+                history_state = self._plot_history_state(i)
+                query_paths = []
+                need_start = None
+                need_end = None
+                curves = []
+                versions = []
+                for path in active_paths:
+                    target_ch = ch_index_by_path.get(path, -1)
+                    version = (path, 0, None)
+                    x_view = y_view = None
+                    if target_ch != -1:
+                        t_data = self.ch_time_stamps[target_ch]
+                        v_data = self.ch_buffers[target_ch]
+                        count = min(len(t_data), len(v_data))
+                        mem_first = float(t_data[0]) if count > 0 else None
+                        if count > 0:
+                            version = (path, count, float(t_data[count - 1]))
+                        query_paths.append(path)
+                        need = self._history_need_range(min_x, max_x, follow_live, mem_first)
+                        if need is not None:
+                            if need_start is None or need[0] < need_start:
+                                need_start = need[0]
+                            if need_end is None or need[1] > need_end:
+                                need_end = need[1]
+                        x_view, y_view = self._combine_plot_series(
+                            path, t_data, v_data, count, min_x, max_x,
+                            follow_live, mem_first, history_state,
+                        )
+                    if x_view is not None:
+                        curves.append((path, x_view, y_view))
+                    versions.append(version)
+                history_request = None
+                if query_paths and need_start is not None:
+                    q_start, q_end = self._history_query_bounds(need_start, need_end, x_span)
+                    bounds = history_state.get("bounds")
+                    covered = (history_state.get("paths") == tuple(query_paths)
+                               and bounds is not None
+                               and bounds[0] <= need_start + 1e-6
+                               and bounds[1] >= need_end - 1e-6)
+                    pending_key = history_state.get("pending_key")
+                    request_key = (tuple(query_paths), round(q_start, 3), round(q_end, 3))
+                    if not covered and pending_key != request_key:
+                        history_request = request_key
+                key = (layout_id, tuple(active_paths), fixed_range,
+                       pw.width(), pw.height(), tuple(versions))
+                if curves:
+                    # Smooth-follow scrolling changes the view even without new
+                    # samples; quantize so a settled axis stops repainting.
+                    key = key + (round(min_x * 4.0), round(max_x * 4.0))
+                elif active_paths:
+                    # Keep the empty live axis scrolling like before.
+                    key = key + (int(time.time() * 20.0),)
+                snapshots.append((i, pw, active_paths, curves, min_x, max_x,
+                                  fixed_range, key, history_request))
+
+        drew_any = False
+        for (i, pw, active_paths, curves, min_x, max_x,
+             fixed_range, key, history_request) in snapshots:
+            if history_request is not None:
+                self._schedule_plot_history(i, history_request)
+            if not force and render_keys[i] == key:
+                continue
+            curves_map = self.plot_curves_dict[i]
+            band_items = self._plot_band_items(i)
+            self._plot_range_guard = getattr(self, "_plot_range_guard", 0) + 1
+            try:
+                pw.setXRange(min_x, max_x, padding=0)
+                for pk in list(curves_map.keys()):
                     if pk not in active_paths and pk in curves_map:
                         self.plot_legends[i].removeItem(pk)
                         pw.removeItem(curves_map[pk])
                         del curves_map[pk]
+                        self._remove_plot_band(i, pk)
 
-                for path in active_paths:
+                # First/min/max/last envelope points per absolute pixel-aligned
+                # column; noisy runs become translucent min/max bands.
+                max_points = max(1600, min(6000, int(pw.width()) * 4))
+                view_box = pw.getViewBox()
+                y_range = (fixed_range[2:4] if fixed_range is not None
+                           else view_box.viewRange()[1])
+                y_span = float(y_range[1]) - float(y_range[0])
+                plot_height = float(view_box.height() or pw.height())
+                px_per_y = plot_height / y_span if y_span > 0 else 0.0
+                visible_y_min = np.inf
+                visible_y_max = -np.inf
+                curved_paths = set()
+                normalize_enabled = bool(getattr(self, "plot_normalize_enabled", False))
+                norm_bounds = {}
+                for path, x_view, y_view in curves:
                     try:
-                        target_ch = self.ch_paths.index(path)
-                    except ValueError:
-                        target_ch = -1
-                    if target_ch != -1 and self.ch_buffers[target_ch]:
-                        t_data = self.ch_time_stamps[target_ch]
-                        v_data = self.ch_buffers[target_ch]
-                        start_idx = bisect.bisect_left(t_data, min_x)
-                        if len(t_data) > start_idx:
-                            x_arr, y_arr = self._display_plot_data(t_data, v_data, start_idx)
-                            if path not in curves_map:
-                                smooth_pen = QPen(QColor(self._curve_color(path)), 2.0)
-                                smooth_pen.setCosmetic(True)
-                                smooth_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                                smooth_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                                curves_map[path] = pw.plot(pen=smooth_pen, antialias=True, name=path)
-                                curves_map[path].setClipToView(True)
-                                curves_map[path].setDownsampling(auto=True, method="peak")
-                            curves_map[path].setData(x_arr, y_arr)
-            except: pass 
+                        y_work = np.asarray(y_view, dtype=float)
+                    except (TypeError, ValueError):
+                        y_work = None
+                    gain = float(self._curve_display(path)["gain"])
+                    if y_work is not None and abs(gain - 1.0) > 1e-15:
+                        y_work = y_work * gain
+                    if normalize_enabled and y_work is not None:
+                        finite = y_work[np.isfinite(y_work)]
+                        if finite.size:
+                            n_lo = float(np.min(finite))
+                            n_hi = float(np.max(finite))
+                        else:
+                            n_lo, n_hi = 0.0, 1.0
+                        norm_bounds[path] = (n_lo, n_hi)
+                        if n_hi > n_lo:
+                            y_work = (y_work - n_lo) / (n_hi - n_lo)
+                        else:
+                            y_work = np.full(y_work.size, 0.5, dtype=float)
+                    envelope = (_plot_envelope(
+                        x_view, y_work, max_points, fast=(len(curves) > 4)
+                    ) if y_work is not None else None)
+                    if envelope is None:
+                        curve = curves_map.get(path)
+                        if curve is not None:
+                            curve.setData([], [])
+                        self._update_plot_band(i, pw, path, [], band_items)
+                        curved_paths.add(path)
+                        continue
+                    y_arr = envelope[1]
+                    if y_arr.size:
+                        y_lo = float(np.min(y_arr))
+                        y_hi = float(np.max(y_arr))
+                        if np.isfinite(y_lo) and np.isfinite(y_hi):
+                            if y_lo < visible_y_min: visible_y_min = y_lo
+                            if y_hi > visible_y_max: visible_y_max = y_hi
+                    line_x, line_y, bands = _jitter_band_series(envelope, px_per_y)
+                    if path not in curves_map:
+                        curves_map[path] = _create_plot_curve(
+                            pw, self._curve_pen(path), name=path
+                        )
+                        curves_map[path].setClipToView(True)
+                    curves_map[path].setData(line_x, line_y)
+                    self._update_plot_band(i, pw, path, bands, band_items)
+                    curved_paths.add(path)
+                norm_list = getattr(self, "_plot_normalization_bounds", None)
+                if not isinstance(norm_list, list) or len(norm_list) != 3:
+                    norm_list = [{}, {}, {}]
+                    self._plot_normalization_bounds = norm_list
+                norm_list[i] = norm_bounds
+                for path in active_paths:
+                    if path not in curved_paths:
+                        self._update_plot_band(i, pw, path, [], band_items)
+
+                mode = self._plot_y_mode(i)
+                y_bounds_valid = visible_y_min <= visible_y_max
+                if mode == "free":
+                    self.canvas_fixed_ranges[i] = None
+                    if hasattr(pw, "set_auto_y_enabled") and not self.is_frozen:
+                        pw.set_auto_y_enabled(False)
+                elif mode.startswith("fixed"):
+                    center = mode == "fixed_center"
+                    if fixed_range is None:
+                        if y_bounds_valid:
+                            fitted = self._fit_plot_y_range(
+                                visible_y_min, visible_y_max, center=center
+                            )
+                            if fitted is not None:
+                                y_lower, y_upper = fitted
+                                self.canvas_fixed_ranges[i] = (
+                                    min_x, max_x, y_lower, y_upper
+                                )
+                                self._apply_plot_y_range_guarded(i, y_lower, y_upper)
+                    elif y_bounds_valid:
+                        y_lower, y_upper = fixed_range[2], fixed_range[3]
+                        if visible_y_min < y_lower or visible_y_max > y_upper:
+                            # One-shot fit keeps its Y range while the waveform
+                            # fits, but expands when new peaks would be clipped.
+                            fitted = self._fit_plot_y_range(
+                                visible_y_min, visible_y_max, center=center
+                            )
+                            if fitted is not None:
+                                y_lower, y_upper = fitted
+                                self.canvas_fixed_ranges[i] = (
+                                    fixed_range[0], fixed_range[1], y_lower, y_upper
+                                )
+                                self._apply_plot_y_range_guarded(i, y_lower, y_upper)
+                else:
+                    # Auto fit modes; frozen views keep their current Y range.
+                    self.canvas_fixed_ranges[i] = None
+                    if y_bounds_valid and not self.is_frozen:
+                        fitted = self._fit_plot_y_range(
+                            visible_y_min, visible_y_max,
+                            center=(mode == "auto_center"),
+                        )
+                        if fitted is not None:
+                            y_lower, y_upper = fitted
+                            self._apply_plot_auto_y_guarded(
+                                i, y_lower, y_upper, enabled=True
+                            )
+                if self.plot_modes[i] == "time" and hasattr(pw, "set_time_overview"):
+                    data_max_overview = self._plot_data_max_ms(i)
+                    overview_high = max(
+                        float(max_x),
+                        float(data_max_overview) if data_max_overview is not None else 0.0,
+                        1.0,
+                    )
+                    pw.set_time_overview((0.0, overview_high))
+                elif hasattr(pw, "set_time_overview"):
+                    pw.set_time_overview(None)
+                programmatic = getattr(self, "_plot_programmatic_x", None)
+                if not isinstance(programmatic, list) or len(programmatic) != 3:
+                    programmatic = [None, None, None]
+                    self._plot_programmatic_x = programmatic
+                programmatic[i] = (min_x, max_x)
+                render_keys[i] = key
+                drew_any = True
+            except Exception:
+                pass
+            finally:
+                self._plot_range_guard = max(
+                    0, getattr(self, "_plot_range_guard", 1) - 1
+                )
+
+        if not self.layout_switching:
+            for idx in range(3):
+                if idx < len(getattr(self, "plot_widgets", [])):
+                    self._remember_plot_snapshot(idx)
+
+        frame_ms = (time.perf_counter() - frame_start) * 1000.0
+        previous_prep = getattr(self, "_plot_work_ms", 0.0)
+        prep_ms = (frame_ms if previous_prep <= 0.0
+                   else previous_prep + 0.2 * (frame_ms - previous_prep))
+        self._plot_work_ms = prep_ms
+        if timer is not None and timer.isActive() and drew_any:
+            # EmberProbe's draw() rule: interval = clamp(2 x drawDuration,
+            # 16..80 ms). Paint time comes from _PlotPaintProbe.
+            draw_ms = prep_ms + getattr(self, "_plot_paint_ms", 0.0)
+            target = int(max(16, min(80, round(draw_ms * 2.0))))
+            if target != int(timer.interval()):
+                timer.setInterval(target)
 
     def _nearest_fft_sample(self, plot_idx, scene_pos, max_distance=34.0):
         result_map = self.fft_results[plot_idx]
@@ -1271,7 +2926,13 @@ class _WindowPlotMixin:
         self.hover_labels[plot_idx].setPos(frequency, display_value)
         self.hover_labels[plot_idx].setVisible(True)
 
-    def handle_plot_mouse_move(self, pos, plot_idx):
+    def handle_plot_mouse_move(self, pos, plot_idx, max_distance=34.0):
+        if 0 <= plot_idx < 3 and getattr(self, "active_plot_idx", 0) != plot_idx:
+            self.active_plot_idx = plot_idx
+            try:
+                self._refresh_plot_status()
+            except Exception:  # noqa: BLE001
+                pass
         if not self.is_frozen or self.layout_switching: return
         if self.plot_modes[plot_idx] == "fft":
             try:
@@ -1297,28 +2958,37 @@ class _WindowPlotMixin:
                 self.h_lines[plot_idx].setPos(mouse_point.y())
                 self.h_lines[plot_idx].setVisible(True)
 
-            nearest = self._nearest_visible_sample(plot_idx, pos)
+            nearest = self._nearest_visible_sample(
+                plot_idx, pos, max_distance=max_distance
+            )
             if nearest is None:
                 self.hover_dots[plot_idx].setVisible(False)
                 self.hover_labels[plot_idx].setVisible(False)
                 return
-            exact_x, exact_y, _display_channel, path = nearest
-            point_key = (path, exact_x, exact_y)
+            exact_x, draw_y, _display_channel, path = nearest
+            scaled_value = self._curve_value_from_draw(plot_idx, path, draw_y)
+            point_key = (path, exact_x, draw_y, scaled_value)
             if point_key == self.hover_last_point[plot_idx]:
                 return
             self.hover_last_point[plot_idx] = point_key
 
             if self.hover_dots[plot_idx]:
                 self.hover_dots[plot_idx].setData(
-                    [exact_x], [exact_y], brush=pg.mkBrush(self._curve_color(path))
+                    [exact_x], [draw_y], brush=pg.mkBrush(self._curve_color(path))
                 )
                 self.hover_dots[plot_idx].setVisible(True)
 
             if self.hover_labels[plot_idx]:
-                self.hover_labels[plot_idx].setText(f" {path}\n t: {exact_x:.1f} ms  ·  v: {exact_y:.4f} ")
-                self.hover_labels[plot_idx].setPos(exact_x, exact_y)
+                value_text = self._format_curve_display(path, scaled_value)
+                gain = self._curve_display(path)["gain"]
+                gain_text = f" (×{gain:g})" if abs(gain - 1.0) > 1e-12 else ""
+                self.hover_labels[plot_idx].setText(
+                    f" {path}\n t: {exact_x:.1f} ms  ·  v: {value_text}{gain_text} "
+                )
+                self.hover_labels[plot_idx].setPos(exact_x, draw_y)
                 self.hover_labels[plot_idx].setVisible(True)
-        except: pass
+        except Exception:
+            pass
 
     def show_plot_context_menu(self, pos, plot_idx):
         """Show only MCU Studio actions; never expose pyqtgraph's internal menu."""
@@ -1327,9 +2997,15 @@ class _WindowPlotMixin:
         pw = self.plot_widgets[plot_idx]
         if pw.isHidden() or not pw.isVisible():
             return
+        self.active_plot_idx = int(plot_idx)
+        self._refresh_plot_status()
 
         menu = RoundedMenu(self)
         menu.setStyleSheet(self.popup_menu_style)
+        stacks, _times, _snapshots = self._ensure_plot_undo_state()
+        undo_action = menu.addAction("撤销上一视图    Ctrl+Z")
+        undo_action.setEnabled(bool(stacks[plot_idx]))
+        menu.addSeparator()
         scalar_items = self._debug_scalar_items()
         channel_menu = menu.addMenu(f"添加变量到 CH{plot_idx + 1}")
         if not scalar_items:
@@ -1377,6 +3053,48 @@ class _WindowPlotMixin:
             empty = color_menu.addAction("当前 CH 暂无变量")
             empty.setEnabled(False)
 
+        style_actions = {}
+        style_menu = menu.addMenu("变量显示样式")
+        if self.plot_active_paths[plot_idx]:
+            for path in self.plot_active_paths[plot_idx]:
+                path_menu = style_menu.addMenu(path)
+                curve_style = self._curve_display(path)
+                base_menu = path_menu.addMenu("显示进制")
+                for base_key, base_label in CURVE_BASES:
+                    action = base_menu.addAction(base_label)
+                    action.setCheckable(True)
+                    action.setChecked(base_key == curve_style["base"])
+                    style_actions[action] = (
+                        lambda variable=path, selected=base_key:
+                        self.set_curve_base(variable, selected)
+                    )
+                line_menu = path_menu.addMenu("线型")
+                for line_key, line_label in CURVE_LINE_STYLES:
+                    action = line_menu.addAction(line_label)
+                    action.setCheckable(True)
+                    action.setChecked(line_key == curve_style["line"])
+                    style_actions[action] = (
+                        lambda variable=path, selected=line_key:
+                        self.set_curve_line_style(variable, selected)
+                    )
+                gain_action = path_menu.addAction(f"临时增益…（当前 ×{curve_style['gain']:g}）")
+                style_actions[gain_action] = (
+                    lambda variable=path: self._prompt_curve_gain(variable)
+                )
+                plus_action = path_menu.addAction("增益 +0.1")
+                style_actions[plus_action] = (
+                    lambda variable=path:
+                    self.set_curve_gain(variable, self._curve_display(variable)["gain"] + 0.1)
+                )
+                minus_action = path_menu.addAction("增益 -0.1")
+                style_actions[minus_action] = (
+                    lambda variable=path:
+                    self.set_curve_gain(variable, self._curve_display(variable)["gain"] - 0.1)
+                )
+        else:
+            empty = style_menu.addAction("当前 CH 暂无变量")
+            empty.setEnabled(False)
+
         menu.addSeparator()
         display_menu = menu.addMenu("显示模式")
         time_action = display_menu.addAction("时域波形")
@@ -1394,15 +3112,50 @@ class _WindowPlotMixin:
         measure_action.setEnabled(self.plot_modes[plot_idx] == "time")
         detail_action = menu.addAction("测量分析（区间统计 / 阶跃响应）…")
         detail_action.setEnabled(self.plot_modes[plot_idx] == "time")
-        adapt_action = menu.addAction("自动适应当前波形")
-        adapt_action.setEnabled(self.plot_modes[plot_idx] == "time")
+        adapt_menu = menu.addMenu("纵轴适配")
+        adapt_actions = {}
+        current_mode = self._plot_y_mode(plot_idx)
+        for label, center, auto, mode_key in (
+            ("单次居中留白", True, False, "fixed_center"),
+            ("单次全屏适配", False, False, "fixed_full"),
+            ("自动居中留白", True, True, "auto_center"),
+            ("自动全屏适配", False, True, "auto_full"),
+        ):
+            action = adapt_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(current_mode == mode_key)
+            action.setEnabled(self.plot_modes[plot_idx] == "time")
+            adapt_actions[action] = (center, auto)
+        adapt_menu.addSeparator()
+        fit_now_action = adapt_menu.addAction("按当前可见曲线适配（不改时间窗）")
+        fit_now_action.setEnabled(self.plot_modes[plot_idx] == "time")
+        normalize_action = menu.addAction("归一化曲线（0~1 比较）")
+        normalize_action.setCheckable(True)
+        normalize_action.setChecked(bool(getattr(self, "plot_normalize_enabled", False)))
+        normalize_action.setEnabled(self.plot_modes[plot_idx] == "time")
+        window_menu = menu.addMenu("时间窗口")
+        window_actions = {}
+        for label, seconds in (("5 秒", 5), ("10 秒", 10), ("30 秒", 30),
+                               ("60 秒", 60), ("全部历史", 0)):
+            action = window_menu.addAction(label)
+            action.setEnabled(self.plot_modes[plot_idx] == "time")
+            window_actions[action] = seconds
+        follow_action = menu.addAction("跟随最新数据")
+        follow_action.setEnabled(
+            self.plot_modes[plot_idx] == "time"
+            and not self._plot_view_state(plot_idx).get("follow", True)
+        )
         clear_action = menu.addAction("清除测量标记")
         clear_action.setEnabled(any(self.measurement_points))
         menu.addSeparator()
         export_action = menu.addAction("导出采样 CSV…")
         clear_history_action = menu.addAction("清空历史采样数据…")
         chosen = menu.exec(pw.mapToGlobal(pos))
-        if chosen == time_action:
+        if chosen is None:
+            return
+        if chosen == undo_action:
+            self.undo_plot_view(plot_idx)
+        elif chosen == time_action:
             self.set_plot_mode(plot_idx, "time")
         elif chosen == fft_action:
             self.set_plot_mode(plot_idx, "fft")
@@ -1412,8 +3165,23 @@ class _WindowPlotMixin:
             self.toggle_measurement_mode(measure_action.isChecked())
         elif chosen == detail_action:
             self.open_measurement_detail(plot_idx)
-        elif chosen == adapt_action:
-            self.start_canvas_auto_adapt()
+        elif chosen in adapt_actions:
+            center, auto = adapt_actions[chosen]
+            if not self.apply_plot_y_adapt(plot_idx, center=center, auto=auto):
+                if hasattr(self, "lbl_status_text"):
+                    self.lbl_status_text.setText("纵轴适配：当前视图暂无有效波形数据")
+        elif chosen == fit_now_action:
+            if not self.apply_plot_y_adapt(plot_idx, center=False, auto=False):
+                if hasattr(self, "lbl_status_text"):
+                    self.lbl_status_text.setText("纵轴适配：当前视图暂无有效波形数据")
+        elif chosen == normalize_action:
+            self.toggle_plot_normalization(normalize_action.isChecked())
+        elif chosen in style_actions:
+            style_actions[chosen]()
+        elif chosen == follow_action:
+            self.follow_latest_plot(plot_idx)
+        elif chosen in window_actions:
+            self.set_plot_time_window(plot_idx, window_actions[chosen])
         elif chosen == clear_action:
             self.clear_measurements()
         elif chosen == export_action:
@@ -1451,6 +3219,7 @@ class _WindowPlotMixin:
             if curve is not None:
                 self.plot_legends[plot_idx].removeItem(path)
                 self.plot_widgets[plot_idx].removeItem(curve)
+            self._remove_plot_band(plot_idx, path)
 
     def _color_icon(self, color):
         pixmap = QPixmap(14, 14)
@@ -1494,13 +3263,15 @@ class _WindowPlotMixin:
         normalized = QColor(color).name()
         self.curve_colors[path] = normalized
         self.db.save_config(f"curve_color:{path}", normalized)
-        for curves in self.plot_curves_dict:
+        band_color = QColor(normalized)
+        band_color.setAlphaF(BAND_FILL_ALPHA)
+        band_dict = getattr(self, "plot_band_dict", None)
+        for plot_idx, curves in enumerate(self.plot_curves_dict):
             curve = curves.get(path)
-            if curve is None:
-                continue
-            pen = QPen(QColor(normalized), 2.0)
-            pen.setCosmetic(True)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            curve.setPen(pen)
+            if curve is not None:
+                curve.setPen(self._curve_pen(path))
+            if isinstance(band_dict, list) and len(band_dict) == 3:
+                band_item = band_dict[plot_idx].get(path)
+                if band_item is not None:
+                    band_item.set_color(band_color)
         self.update_plot_canvas()

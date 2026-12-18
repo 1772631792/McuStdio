@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.5.6
+# MCU Live Watch Studio V2.5.7
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.5.6 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.5.7 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 目录
 
-- [V2.5.6 重点更新](#v256-重点更新)
+- [V2.5.7 重点更新](#v257-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
@@ -28,32 +28,33 @@
 - [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.5.6 重点更新
+## V2.5.7 重点更新
 
-- **修复 J-Link 多变量同时采样偶发巨大异常值**：连续块读取改为按对齐 32 位字原子读取（不再逐字节读导致撕裂），并修正 `double / int64 / unsigned` 类型回退推断。
-- **测量分析面板改版**：顶部两个选项卡，默认“区间测量”，另一页“阶跃响应”。“区间测量”用宽表格一行一个变量列出 CH1–CH3 所有勾选显示的变量（变量、通道、采样点、均值、标准差、方差、最小/最大值、峰峰值、首/末值），便于对比，切换测量点自动重算；窗口可拉宽，深/浅主题自适应。“阶跃响应”按单个变量和自定义设定初值/终值计算全部指标。
-- **双击波形一键自适应**：在任意波形视图双击即可适配当前显示范围，无需再点工具栏按钮。
-- **清空历史采样数据**（波形/变量树右键）：后台删除当前配置档历史并压缩数据库，同时清空当前屏幕与内存中的采样数据并重置时间基准，界面不卡顿；清空后重新开始记录（时间从 0 计数），后续多变量合并导出仍按时间戳对齐，配置档、变量绑定保留。
-- **新增 AI 接入（HTTP + MCP）**：配置页勾选“开启 AI 接入”后进入工作站自动启动本机接口（默认 `127.0.0.1:8765`，占用时自动换空闲端口），发现文件 `%TEMP%\mcu_studio_bridge.json` 提供端口与访问令牌；AI 可通过 HTTP 或配套 MCP 服务器读值、写值、控制采样、绑定通道、烧录、复位、导出 CSV、清空历史和关闭程序。
-- 调试器扫描覆盖所有本地固定盘（含 D 盘等非系统盘），先浅层扫描常见安装位置再全盘遍历；多变量 CSV 支持合并导出（第一列 `time_ms`，之后每列一个变量，按时间戳对齐）。
-- 数据库结构未变化，V2.5.5 及更早版本保存的配置数据库可直接使用。
+- **内置 OpenOCD scatter 读取补丁**：内置 OpenOCD 升级为带 `emberprobe_read_scatter` 补丁的构建（单次最多 64 段 / 4096 字节、一次 DAP run），并补充 `libusb-1.0.dll` / `libftdi1.dll`；外部未打补丁 OpenOCD 自动探测并回退。
+- **OpenOCD 读取计划与统一采样**：支持 32 字节间隔合并、4 字节对齐、1024 字节分块与计划缓存；变量表读取并入高速采样 worker（约 20 Hz），每周期限制 4096 字节 / 32 条读命令并带 20–250 ms 截止时间护栏，大表按预算轮转不拖垮波形；探针吞吐不足时自动降速。
+- **指针与复杂对象**：变量右键可只读展开指针目标（标量/结构体/联合体/数组）；父指针与目标同周期读取并在读后复验，指针变化时丢弃旧值自动重试；表格读取失败保留最近值并标注“(上次)”。
+- **写保护与烧录体验**：变量写入限制在 ELF 可写 RAM 段内；记录上次烧录固件 SHA-256 指纹，当前 ELF 不一致时写入前确认；相同固件跳过擦写（OpenOCD `preverify` / J-Link SWD 校验）；新增探针序列号绑定、适配器速度 (kHz) 配置以及 CPUID/目标电压显示。
+- **波形与历史交互**：自绘波形视图重构并优化绘制性能（子像素曲线、包络/抖动带、自适应重绘、平滑跟随）；新增时间轴总览条拖动/缩放/双击跟随、20 步撤销（Ctrl+Z）、四态纵轴适配、归一化、曲线进制/临时增益/线型；历史查询支持 5/10/30/60 秒与全部历史，后台查询并保留约 32 MB 高频内存数据。
+- **采样可靠性**：读取超时或连接重置后自动重连，相同错误提示节流，连续失败才上报一次断线；J-Link 对齐 32 位写入直接回读校验，窄/非对齐写入按需暂停目标执行读改写后恢复。
+- **AI 接入与文档**：实例发现改为用户级注册表并兼容旧发现文件，新增 MCP 客户端一键配置/检测/复制及并发/行数保护；文档目录整理到 `docs/`。
+- 数据库结构未变化，V2.5.6 及更早版本保存的配置数据库可直接使用。
 
-完整版本变化见 [V2.5.6 发布说明](doc/releases/RELEASE_NOTES_V2.5.6.md)和[更新记录](doc/releases/CHANGELOG.md)。
+完整版本变化见 [V2.5.7 发布说明](docs/releases/RELEASE_NOTES_V2.5.7.md)和[更新记录](docs/releases/CHANGELOG.md)。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.5.6 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.6) 提供以下附件：
+[MCU Live Watch Studio V2.5.7 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.7) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.5.6.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/Mcu_Studio_Portable_v2.5.6.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境 | 仅 OpenOCD | 放到单文件版旁边解压 |
-| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.6/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.7/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.5.7.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.7/Mcu_Studio_Portable_v2.5.7.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.7/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.7/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.5.6.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.5.7.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -165,10 +166,15 @@ Mcu_Studio/
 - CH1、CH2、CH3 是三个显示分组，每个 CH 都可以绑定多条变量曲线。
 - 同一变量出现在多个调试窗口或多个 CH 时，底层只采样一次，再分发到不同视图。
 - 支持单图、双图和三图布局，以及 300、500、1000、2000、4000、8000 Hz 和自定义采样频率。
-- 曲线自动分配高辨识度颜色，也可以逐条修改并保存。
+- 曲线自动分配高辨识度颜色，也可以逐条修改颜色、线型（实线/虚线/点线）并保存。
 - 每个视图带紧凑图例，自动适配时会把图例移动到曲线较少的角落。
 - 长时间运行使用有上限的历史缓存和峰值保留降采样，限制绘图点数的同时保留尖峰。
-- 适配只调整一次纵轴；用户滚轮缩放后的范围不会被后续数据反复重置。
+- 暂停/继续统一使用空格键或“暂停/继续”按钮；暂停后可通过鼠标光标查看该时刻读数，单击波形不会改变暂停状态（测量模式下单击仍为选点）。
+- 滚轮以鼠标位置为中心缩放，绘图区缩放两轴、底部坐标区只缩放时间轴、左侧坐标区只缩放纵轴；左键拖动平移，中键拖动只平移时间轴，轻微抖动和纯水平拖动不会关闭自动 Y。
+- 波形底部新增时间轴总览条：拖动高亮窗口平移时间范围，拖动两端把手调整范围；**双击总览条任意位置立即跟随最新数据**（保持当前时间跨度，不改变暂停状态）；右键“时间窗口”仍可选 5/10/30/60 秒或全部历史。
+- `Ctrl+Z`（或右键“撤销上一视图”）撤销最近的平移、缩放、时间范围、适配等操作，最多 20 步；连续滚轮/拖动合并为一步，切换冻结/归一化/清空历史会清空撤销记录。
+- 纵轴适配支持四态：单次居中留白、单次全屏适配、自动居中留白、自动全屏适配（右键波形→纵轴适配切换）；按当前可见曲线计算、不改时间窗；顶部状态标签显示 跟随/历史/冻结 与当前纵轴模式。
+- “归一化”开关将各曲线按当前可见范围映射到 0~1 便于比较量级；右键变量可改波形显示进制（DEC/HEX/BIN）、临时增益（如 ×2、−0.1 步进）和线型，只影响波形显示/读数，不修改原始采样、测量统计和 CSV 导出。冻结或暂停查看期间仍可拖动、缩放、适配和切换视图，状态会保留并继续查询历史数据。
 
 ### FFT、谐波和 THD
 
@@ -189,7 +195,7 @@ Mcu_Studio/
 ![两点差值测量](assets/screenshots/waveform-measurement.png)
 
 - 空格键全局暂停或继续波形，不会误触当前获得焦点的按钮。
-- 在任意波形视图上双击即可一键自适应当前波形显示范围，等价于工具栏的自适应按钮。
+- 空格键仍是唯一的波形暂停/继续快捷键（或点击暂停按钮）；在任意波形视图双击会恢复实时、跟随最新曲线并适配纵轴范围。
 - 冻结后十字光标和数据标签吸附最近的真实采样点。
 - 两点测量自动冻结波形，给出时间差 `Δt` 和数值差 `ΔY`。
 - 测量结果固定在底部状态栏，不遮挡曲线。
@@ -315,39 +321,35 @@ Mcu_Studio/
 2. 勾选后照常点击“连接并进入工作站”。该状态按配置档保存到配置表（`ai_bridge_enabled`），下次打开自动生效；
 3. 进入工作站后程序自动在 `127.0.0.1` 上启动控制接口：
    - 默认端口 `8765`，被占用时自动尝试 `8766–8784`，仍占用则使用系统空闲端口；
-   - 实际端口、访问令牌（token）、进程号写入发现文件 `%TEMP%\mcu_studio_bridge.json`；
-   - 退出或“返回配置”时自动停止接口并删除发现文件。
+   - 实际端口、访问令牌（token）、进程号写入当前用户实例注册表 `%LOCALAPPDATA%\McuStudio\agent-bridges\<pid>.json`，并兼容写入旧版 `%TEMP%\mcu_studio_bridge.json`；
+   - 退出或“返回配置”时自动停止接口并删除本进程的注册表与发现文件。
 
-### 第 2 步：确认发现文件
+### 第 2 步：一键配置 MCP 客户端（推荐）
 
-```powershell
-Get-Content (Join-Path $env:TEMP "mcu_studio_bridge.json")
-```
+1. 点击登录页的 **“MCP 客户端配置…”**（或进入工作站后点击顶部 **“AI 接入”**）；
+2. 在窗口中点击对应客户端的 **写入/更新**，或点击 **复制配置** 粘贴到任意 MCP 客户端：
+   - CodeBuddy、Cursor、Claude Desktop、Claude Code、VS Code (Copilot)、Codex、WorkBuddy；
+   - 写入只合并 `mcu-studio` 条目，保留其他服务器和设置；不覆盖项目文件；
+   - 客户端配置中不保存端口和令牌，程序重启后无需重配；
+   - 打包版自动写入 `Mcu_Studio.exe --mcp`（不依赖系统 Python）；源码运行写入 `python <仓库>/mcp/server.py`；
+3. 点击 **“检测 MCP 连通性”** 可验证 `initialize` 与 `tools/list` 握手。
 
-内容示例：
-
-```json
-{
-  "url": "http://127.0.0.1:8765",
-  "port": 8765,
-  "token": "3f2a...",
-  "pid": 12345,
-  "version": "2.5.6"
-}
-```
+登录页也提供 **“复制 MCP 配置”** 快捷按钮，复制通用 `mcpServers` JSON 片段。
 
 ### 第 3 步：选择接入方式
 
-**方式 A：命令行客户端（推荐，自动读取发现文件和令牌）**
+**方式 A：命令行客户端（推荐，自动读取实例注册表和令牌）**
 
 ```powershell
-python .\tools\mcu_agent.py status
-python .\tools\mcu_agent.py variables
-python .\tools\mcu_agent.py values --names g_cnt_val,g_cnt
-python .\tools\mcu_agent.py samples --names g_cnt_val --since-ms 1000 --until-ms 5000
+python .\mcp\cli.py status
+python .\mcp\cli.py variables
+python .\mcp\cli.py values --names g_cnt_val,g_cnt
+python .\mcp\cli.py samples --names g_cnt_val --since-ms 1000 --until-ms 5000
+python .\mcp\cli.py config list        # 查看各客户端配置状态/路径
+python .\mcp\cli.py config check       # 检测 MCP 握手
 ```
 
-**方式 B：HTTP 直接调用（PowerShell）**
+**方式 B：HTTP 直接调用（PowerShell，兼容旧版发现文件）**
 
 ```powershell
 $info = Get-Content (Join-Path $env:TEMP "mcu_studio_bridge.json") | ConvertFrom-Json
@@ -359,30 +361,30 @@ Invoke-RestMethod -Method Post -Headers $headers -ContentType "application/json"
   -Body '{"name":"g_cnt_val","value":1.25}' "$($info.url)/write"
 ```
 
-**方式 C：MCP 服务器（Claude Desktop / Cursor 等直接作为工具调用）**
+**方式 C：MCP 服务器（Claude Desktop / Cursor / CodeBuddy 等直接作为工具调用）**
 
-在 MCP 客户端配置中加入：
+在 MCP 客户端配置中加入（打包版；源码见 [MCP 说明](mcp/README.md)）：
 
 ```json
 {
   "mcpServers": {
     "mcu-studio": {
-      "command": "python",
-      "args": ["D:/path/to/McuStdio/tools/mcp_mcu_studio.py"]
+      "command": "D:\\path\\to\\Mcu_Studio.exe",
+      "args": ["--mcp"]
     }
   }
 }
 ```
 
-协议为 stdio JSON-RPC，共 20 个工具：`mcu_status`、`mcu_list_variables`、`mcu_read_values`、`mcu_read_samples`、`mcu_write_variable`、`mcu_write_memory`、`mcu_read_memory`、`mcu_add_watch`、`mcu_bind_channel`、`mcu_unbind_channel`、`mcu_start_sampling`、`mcu_stop_sampling`、`mcu_set_sample_rate`、`mcu_connect`、`mcu_disconnect`、`mcu_flash`、`mcu_reset`、`mcu_export_csv`、`mcu_clear_history`、`mcu_close_app`。MCP 进程每次调用都会重新读取发现文件，程序重启或端口变化后无需重启 MCP。
+协议为 stdio JSON-RPC，共 20 个工具：`mcu_status`、`mcu_list_variables`、`mcu_read_values`、`mcu_read_samples`、`mcu_write_variable`、`mcu_write_memory`、`mcu_read_memory`、`mcu_add_watch`、`mcu_bind_channel`、`mcu_unbind_channel`、`mcu_start_sampling`、`mcu_stop_sampling`、`mcu_set_sample_rate`、`mcu_connect`、`mcu_disconnect`、`mcu_flash`、`mcu_reset`、`mcu_export_csv`、`mcu_clear_history`、`mcu_close_app`。MCP 进程每次调用都会重新读取实例注册表/发现文件，程序重启或端口变化后无需重启 MCP；读工具带 `readOnlyHint`，写值/烧录/复位/清空/关闭带 `destructiveHint`，长调用每 5 秒发送进度通知。
 
 ### 第 4 步：常用操作示例
 
 | 想做什么 | 命令行 | HTTP 端点 |
 | --- | --- | --- |
-| 查看状态、通道和最新值 | `python tools\mcu_agent.py status` | `GET /status` |
+| 查看状态、通道和最新值 | `python mcp\cli.py status` | `GET /status` |
 | 读取变量最新值 | `values --names a,b` | `GET /values?names=a,b` |
-| 读取完整采样表 | `samples --names a --since-ms 0` | `GET /samples?...` |
+| 读取采样表（可限时间/行数） | `samples --names a --since-ms 0 --limit 20000` | `GET /samples?names=a&since_ms=&until_ms=&limit=` |
 | 写入调试值 | `write g_cnt_val 1.25` | `POST /write` |
 | 按地址读写内存 | `memory-read 0x20000000 16`、`memory-write ...` | `POST /memory/read`、`POST /memory/write` |
 | 添加监视变量/绑定通道 | `watch g_cnt_val`、`bind g_cnt_val 1` | `POST /watch`、`POST /channel/bind` |
@@ -390,27 +392,29 @@ Invoke-RestMethod -Method Post -Headers $headers -ContentType "application/json"
 | 连接/断开调试后端 | `connect`、`disconnect` | `POST /session/*` |
 | 烧录固件 | `flash D:\app\build\app.elf` | `POST /flash` |
 | 复位运行并重连 | `reset` | `POST /reset` |
-| 合并导出多变量 CSV | `export-csv --all --path D:\data\run.csv` | `POST /export/csv` |
-| 清空历史采样数据 | `clear-history` | `POST /history/clear` |
+| 合并导出多变量 CSV（可按时间范围） | `export-csv --all --path D:\data\run.csv` | `POST /export/csv` |
+| 清空历史采样数据（后台执行） | `clear-history` | `POST /history/clear` |
 | 关闭程序 | `close` | `POST /app/close` |
 
 一次典型的 AI 调试流程：
 
 ```powershell
-python .\tools\mcu_agent.py status                         # 确认后端已连接
-python .\tools\mcu_agent.py values --names g_cnt_val       # 读取当前值
-python .\tools\mcu_agent.py write g_cnt_val 1.25           # 写入测试值
-python .\tools\mcu_agent.py samples --names g_cnt_val --since-ms 0
-python .\tools\mcu_agent.py export-csv --all --path D:\data\step_test.csv
+python .\mcp\cli.py status                         # 确认后端已连接
+python .\mcp\cli.py values --names g_cnt_val       # 读取当前值
+python .\mcp\cli.py write g_cnt_val 1.25           # 写入测试值
+python .\mcp\cli.py samples --names g_cnt_val --since-ms 0
+python .\mcp\cli.py export-csv --all --path D:\data\step_test.csv
 ```
 
 ### 第 5 步：权限与注意事项
 
-- 勾选后 **AI 拥有与本软件完全相同的权限**，不设操作限制：可写值、烧录、复位、清空历史、关闭程序；
-- 接口只绑定 `127.0.0.1`，所有请求必须携带 `X-MCU-Token`（或 `?token=` / `Authorization: Bearer`），令牌来自发现文件，其他机器无法访问；
+- **只需登录页的“开启 AI 接入”一个开关**；勾选后 **AI 拥有与本软件完全相同的权限**，不设操作限制：可写值、烧录、复位、清空历史、关闭程序；MCP 工具注解仅用于提示读取/破坏性操作；
+- 接口只绑定 `127.0.0.1`，所有请求必须携带 `X-MCU-Token`（或 `?token=` / `Authorization: Bearer`），令牌来自实例注册表/发现文件，其他机器无法访问；
 - 未勾选时零监听；可以在不同配置档分别控制；
-- 每个请求都会切回界面线程执行；界面卡住时请求在超时后返回错误；
-- 全部端点、请求/响应格式、MCP 工具 schema 见 [AI 接入文档](doc/AI_BRIDGE.md)。
+- 同时运行多个窗口时，设置环境变量 `MCU_BRIDGE_INSTANCE=<pid 或配置档 ID>` 指定要操作的实例；
+- 需要改变界面/硬件的操作经 GUI 线程执行；`/samples`、`/export/csv`、`/history/clear` 的数据库查询/合并/压缩在后台线程完成，不占 GUI 线程；超时后尚未开始的 GUI 任务会被取消，不会迟到执行；
+- 长时间高压保护：`/samples` 默认最新 20000 行（`limit` 最大 100000）、`/export/csv` 最多 100000 行 / 32 变量、HTTP/MCP/GUI 队列与后台重任务均有并发上限（超限返回明确繁忙/超限错误），具体见文档；
+- 全部端点、请求/响应格式、MCP 工具 schema 见 [AI 接入文档](docs/8-AI接入与MCP.md)。
 
 ## 源码运行、校验与打包
 
@@ -435,7 +439,7 @@ runtime/OpenOCD/bin/openocd.exe
 python .\tools\validate_project.py
 ```
 
-校验不连接探针、不读写 MCU，覆盖 500 组用户与组件组合、PyQt6 单一绑定检查、数据库迁移、线程退出、后端协议、FFT、滑动调节、打包入口和 Git 空白错误。详细维度见[回归测试矩阵](doc/09-回归测试矩阵.md)。
+校验不连接探针、不读写 MCU，覆盖 500 组用户与组件组合、PyQt6 单一绑定检查、数据库迁移、线程退出、后端协议、FFT、滑动调节、打包入口和 Git 空白错误。详细维度见[回归测试矩阵](docs/4-回归测试矩阵.md)。
 
 ### 构建单文件版
 
@@ -460,7 +464,7 @@ python .\build_portable.py
 
 ```powershell
 python .\release.py --dry-run   # 检查令牌、产物与连通性
-python .\release.py             # 创建/更新 v2.5.6 Release 并上传附件
+python .\release.py             # 创建/更新 v2.5.7 Release 并上传附件
 ```
 
 旧的可视化上传工具仍然可用：
@@ -479,7 +483,6 @@ McuStdio/
 ├─ build.py                      # 单文件版构建入口
 ├─ build_portable.py             # 内置 OpenOCD 的便携版构建入口
 ├─ release.py                    # 一键创建/更新 GitHub Release 并上传产物
-├─ AI.md                         # AI 协作入口：模块关系与调用链
 ├─ mcu_studio/                   # 程序实现
 │  ├─ core.py                    # ELF/DWARF、数据库、配置、探针发现
 │  ├─ workers.py                 # 全部后台线程
@@ -488,20 +491,25 @@ McuStdio/
 │  ├─ ui.py                      # UI 门面（re-export）
 │  └─ ui_parts/                  # UI 实现：主题、控件、对话框、窗口 Mixin
 ├─ assets/                       # 图标与 README 截图
+├─ mcp/                          # 全部 MCP/Agent 接入代码（服务器、工具、客户端配置、CLI、测试）
 ├─ runtime/OpenOCD/              # 内置 OpenOCD 与 cfg
-├─ tools/                        # 校验、AI 客户端/MCP 与 Release 上传工具
-└─ doc/                          # 精简专题、构建、测试与版本文档
+├─ tools/                        # 无硬件校验、回归矩阵与 Release 上传工具
+└─ docs/                          # 文档目录：README.md 索引、1–9 专题、releases/ 版本记录
 ```
 
-- [精简文档目录](doc/README.md)
-- [AI 协作入口](AI.md)
-- [AI 代码地图](doc/AI_ARCHITECTURE.md)
-- [AI 接入（HTTP + MCP）](doc/AI_BRIDGE.md)
-- [连接与后端](doc/02-连接与后端.md)
-- [变量监视与波形](doc/03-变量监视与波形.md)
-- [构建与发布](doc/06-构建与发布.md)
-- [回归测试矩阵](doc/09-回归测试矩阵.md)
-- [采样毛刺问题分析与修复](doc/10-采样毛刺问题分析与修复.md)
-- [V2.5.6 发布说明](doc/releases/RELEASE_NOTES_V2.5.6.md)
+- [精简文档目录](docs/README.md)
+- [连接与后端](docs/1-连接与后端.md)
+- [变量监视与波形](docs/2-变量监视与波形.md)
+- [构建与发布](docs/3-构建与发布.md)
+- [回归测试矩阵](docs/4-回归测试矩阵.md)
+- [采样毛刺问题分析与修复](docs/5-采样毛刺问题分析与修复.md)
+- [AI 协作入口](docs/6-AI协作入口.md)
+- [AI 代码地图](docs/7-AI代码地图.md)
+- [AI 接入（HTTP + MCP）](docs/8-AI接入与MCP.md)
+- [MCP 目录与手动接入说明](mcp/README.md)
+- [V2.5.7 发布说明](docs/releases/RELEASE_NOTES_V2.5.7.md)
+- [V2.5.6 发布说明](docs/releases/RELEASE_NOTES_V2.5.6.md)
+- [更新记录](docs/releases/CHANGELOG.md)
+- [版本更新规范](docs/9-版本更新规范.md)
 
 第三方运行库和工具保留各自许可证。

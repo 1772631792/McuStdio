@@ -29,7 +29,9 @@ from ..common import (
     SampleHistoryWriter,
     VariableWriteWorker,
     __version__,
+    FifoLock,
     connect_openocd_tcl,
+    jlink_connection_options,
     jlink_dll_path,
     json,
     normalize_fft_settings,
@@ -51,6 +53,13 @@ from ..widgets import (
 )
 from ..dialogs import (
     pylink,
+)
+from ..waveform import (
+    WaveformLineOverlay,
+    WaveformPlot,
+    WaveformPolylineOverlay,
+    WaveformScatterOverlay,
+    WaveformTextOverlay,
 )
 
 
@@ -107,8 +116,25 @@ class _WindowLifecycleMixin:
         self.elf_update_pending = False
         self.jlink_native_instance = None 
         self.jlink_lock = threading.RLock()
+        self.openocd_arbiter = FifoLock()
+        self.low_speed_socket_cache = {"socket": None}
         self.openocd_link_alive = False  
+        self.probe_info = {}
+        self._elf_fingerprint_cache = None
+        self._pending_flash_fingerprint = None
+        self._firmware_mismatch_accepted = None
+        try:
+            saved_firmware = json.loads(
+                self.db.get_config("last_flashed_elf_fingerprint", "") or "null"
+            )
+        except (TypeError, ValueError):
+            saved_firmware = None
+        self.last_flashed_elf_fingerprint = (
+            saved_firmware if isinstance(saved_firmware, dict) else None
+        )
         self.latest_values = {}
+        self.pointer_values = {}
+        self._table_retry_scheduled = False
         self.low_speed_round_robin_offset = 0
         try:
             standalone = json.loads(self.db.get_config("standalone_debug_variables_v1", "[]"))
@@ -161,6 +187,16 @@ class _WindowLifecycleMixin:
         self.fft_settings = [dict(DEFAULT_FFT_SETTINGS) for _ in range(3)]
         self.fft_last_update = [0.0, 0.0, 0.0]
         self.fft_results = [{}, {}, {}]
+        self.plot_y_modes = ["auto_full", "auto_full", "auto_full"]
+        self.plot_normalize_enabled = False
+        self.active_plot_idx = 0
+        self.plot_undo_stacks = [[], [], []]
+        self.plot_last_view_snapshots = [None, None, None]
+        self.plot_undo_last_time = [-999.0, -999.0, -999.0]
+        self._plot_undo_restoring = False
+        self.curve_display_settings = {}
+        self._plot_normalize_saved = [None, None, None]
+        self._plot_normalization_bounds = [{}, {}, {}]
         try:
             saved_fft_state = json.loads(self.db.get_config(self.FFT_STATE_KEY, "{}"))
         except (TypeError, ValueError):
@@ -181,9 +217,11 @@ class _WindowLifecycleMixin:
 
         self.init_ui()
         self.variable_write_worker = VariableWriteWorker(
-            self.config, self.jlink_native_instance, self.jlink_lock, self
+            self.config, self.jlink_native_instance, self.jlink_lock, self,
+            openocd_arbiter=self.openocd_arbiter,
         )
         self.variable_write_worker.finished_signal.connect(self._variable_write_finished)
+        self.variable_write_worker.link_lost.connect(self._handle_backend_connection_lost)
         self.variable_write_worker.start()
         self.history_session_id = f"{int(time.time() * 1000)}-{os.getpid()}"
         self.history_last_saved_ms = {}
@@ -206,7 +244,7 @@ class _WindowLifecycleMixin:
 
         self.timer_table = QTimer()
         self.timer_table.timeout.connect(self.low_speed_tree_refresh)
-        self.timer_table.start(200)
+        self.timer_table.start(50)
 
         self.timer_plot = QTimer()
         self.timer_plot.timeout.connect(self.update_plot_canvas)
@@ -246,11 +284,16 @@ class _WindowLifecycleMixin:
             bridge.start()
             self._ai_bridge = bridge
             self.lbl_status_text.setToolTip(
-                f"AI 接口：{bridge.url} · 发现文件：{bridge.discovery_path}"
+                f"AI 接口：{bridge.url} · 实例文件：{bridge.registry_path}"
             )
             print(f"AI 接口已启动：{bridge.url}")
         except Exception as exc:
             print(f"AI 接口启动失败：{exc}")
+
+    def open_ai_access_dialog(self):
+        from ..mcp_dialog import McpAccessDialog
+
+        McpAccessDialog(self).exec()
 
     def stop_ai_bridge(self):
         bridge = getattr(self, "_ai_bridge", None)
@@ -278,6 +321,7 @@ class _WindowLifecycleMixin:
                     raise RuntimeError("OpenOCD 进程未运行")
                 self.tcl_socket = connect_openocd_tcl(self.config, timeout=0.5)
                 self.openocd_link_alive = True
+                self._refresh_probe_info()
                 print("⚡ 主控 TCL 管道建立成功。")
             except Exception as e:
                 self.openocd_link_alive = False
@@ -287,11 +331,16 @@ class _WindowLifecycleMixin:
             try:
                 if pylink is None: return
                 dll_file = jlink_dll_path(self.config.jlink_dll_dir)
+                serial_no, speed_khz = jlink_connection_options(self.config)
                 self.jlink_native_instance = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
                 with self.jlink_lock:
-                    self.jlink_native_instance.open()
+                    if serial_no is not None:
+                        self.jlink_native_instance.open(serial_no=serial_no)
+                    else:
+                        self.jlink_native_instance.open()
                     self.jlink_native_instance.set_tif(pylink.enums.JLinkInterfaces.SWD)
-                    self.jlink_native_instance.connect(self.config.jlink_connect_device, speed=4000)
+                    self.jlink_native_instance.connect(self.config.jlink_connect_device, speed=speed_khz)
+                self._refresh_probe_info()
                 print("⚡ 原生 J-Link 内核握手成功！")
             except Exception as e:
                 self.jlink_native_instance = None
@@ -337,6 +386,21 @@ class _WindowLifecycleMixin:
                 self.toggle_freeze()
             event.accept()
             return True
+        if (event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress,
+                             QEvent.Type.KeyRelease)
+                and event.key() == Qt.Key.Key_Z
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            focus = QApplication.focusWidget()
+            if focus is not None and (
+                focus.inherits("QLineEdit") or focus.inherits("QTextEdit")
+                or focus.inherits("QPlainTextEdit")
+                or focus.inherits("QAbstractSpinBox")
+            ):
+                return super().eventFilter(watched, event)
+            if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                self.undo_plot_view()
+            event.accept()
+            return True
         return super().eventFilter(watched, event)
 
     def init_ui(self):
@@ -374,8 +438,21 @@ class _WindowLifecycleMixin:
 
         self.btn_canvas_adapt = QPushButton("适配")
         self.btn_canvas_adapt.setProperty("plotTool", True)
-        self.btn_canvas_adapt.setToolTip("立即按当前时间窗内的数据适配纵轴范围")
+        self.btn_canvas_adapt.setToolTip(
+            "按当前可见曲线做一次全屏适配（不改时间窗）；右键波形→纵轴适配可选\n"
+            "单次/自动的居中留白或全屏模式；在波形上双击会恢复实时、跟随最新曲线并适配；\n"
+            "暂停/继续波形统一使用空格键；Ctrl+Z 撤销上一视图"
+        )
         self.btn_canvas_adapt.clicked.connect(lambda: self.start_canvas_auto_adapt())
+
+        self.btn_normalize = QPushButton("归一化")
+        self.btn_normalize.setProperty("plotTool", True)
+        self.btn_normalize.setCheckable(True)
+        self.btn_normalize.setToolTip(
+            "将各条曲线按当前可见范围映射到 0~1 方便比较量级；\n"
+            "只影响波形显示，不改原始采样、测量统计和 CSV 导出"
+        )
+        self.btn_normalize.clicked.connect(self.toggle_plot_normalization)
 
         self.btn_measure = QPushButton("测量")
         self.btn_measure.setProperty("plotTool", True)
@@ -417,6 +494,11 @@ class _WindowLifecycleMixin:
         self.btn_back_config.setAccessibleName("返回配置")
         self.btn_back_config.setToolTip("安全停止当前采样并返回配置；不会向 MCU 发送复位或暂停命令")
         self.btn_back_config.clicked.connect(self.return_to_configuration)
+
+        self.btn_ai_access = QPushButton("AI 接入")
+        self.btn_ai_access.setProperty("plotTool", True)
+        self.btn_ai_access.setToolTip("MCP 客户端配置：查看接口状态、一键写入/移除配置、复制配置、检测连通性")
+        self.btn_ai_access.clicked.connect(self.open_ai_access_dialog)
 
         sampling_caption = QLabel("采样")
         sampling_caption.setObjectName("fieldCaption")
@@ -481,6 +563,8 @@ class _WindowLifecycleMixin:
         top.addWidget(btn_add)
         top.addWidget(btn_adv_c)
         top.addStretch()
+        top.addWidget(self.btn_ai_access)
+        top.addSpacing(4)
         top.addWidget(self.btn_back_config)
         top.addSpacing(6)
         top.addWidget(action_strip)
@@ -523,8 +607,11 @@ class _WindowLifecycleMixin:
         self.fft_summary_items = []
         self.fft_harmonic_markers = []
 
+        accent_color = "#0a84ff" if self.is_dark_theme else "#007aff"
         for i in range(3):
-            pw = pg.PlotWidget()
+            pw = WaveformPlot()
+            if hasattr(pw, "set_accent_color"):
+                pw.set_accent_color(accent_color)
             pw.setBackground(self.theme_colors['plot_bg'])
             pw.showGrid(x=True, y=True, alpha=0.12)
             pw.setLabel('bottom', '时间 (ms)')
@@ -533,7 +620,6 @@ class _WindowLifecycleMixin:
                 axis = pw.getAxis(axis_name)
                 axis.setPen(pg.mkPen(self.theme_colors['axis']))
                 axis.setTextPen(pg.mkPen(self.theme_colors['axis_text']))
-            pw.getViewBox().setDefaultPadding(0.0)
             pw.getPlotItem().setMenuEnabled(False)
             pw.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             pw.customContextMenuRequested.connect(lambda pos, idx=i: self.show_plot_context_menu(pos, idx))
@@ -549,7 +635,7 @@ class _WindowLifecycleMixin:
             legend.setVisible(False)
             self.plot_legends.append(legend)
 
-            fft_summary = pg.TextItem(
+            fft_summary = WaveformTextOverlay(
                 anchor=(1, 0),
                 color=self.theme_colors['axis_text'],
                 fill=pg.mkBrush(28, 28, 30, 225) if self.is_dark_theme else pg.mkBrush(255, 255, 255, 235),
@@ -560,7 +646,7 @@ class _WindowLifecycleMixin:
             pw.addItem(fft_summary)
             self.fft_summary_items.append(fft_summary)
 
-            harmonic_markers = pg.ScatterPlotItem(size=9, symbol='t', pen=pg.mkPen(None))
+            harmonic_markers = WaveformScatterOverlay(size=9, symbol='t', pen=pg.mkPen(None))
             harmonic_markers.setZValue(35)
             harmonic_markers.setVisible(False)
             pw.addItem(harmonic_markers)
@@ -568,9 +654,18 @@ class _WindowLifecycleMixin:
             pw.getViewBox().sigRangeChanged.connect(
                 lambda *_, idx=i: self._position_fft_summary(idx)
             )
+            pw.getViewBox().sigRangeChanged.connect(
+                lambda *_, idx=i: self._handle_plot_range_changed(idx)
+            )
 
-            v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen(self.theme_colors['crosshair'], width=1, style=Qt.PenStyle.DashLine))
-            h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen(self.theme_colors['crosshair'], width=1, style=Qt.PenStyle.DashLine))
+            v_line = WaveformLineOverlay(
+                angle=90, movable=False,
+                pen=pg.mkPen(self.theme_colors['crosshair'], width=1, style=Qt.PenStyle.DashLine),
+            )
+            h_line = WaveformLineOverlay(
+                angle=0, movable=False,
+                pen=pg.mkPen(self.theme_colors['crosshair'], width=1, style=Qt.PenStyle.DashLine),
+            )
             v_line.setVisible(False)
             h_line.setVisible(False)
             pw.addItem(v_line)
@@ -578,12 +673,16 @@ class _WindowLifecycleMixin:
             self.v_lines.append(v_line)
             self.h_lines.append(h_line)
 
-            hover_dot = pg.ScatterPlotItem(size=10, pen=pg.mkPen(self.theme_colors['hover_pen'], width=2))
+            hover_dot = WaveformScatterOverlay(
+                size=10, pen=pg.mkPen(self.theme_colors['hover_pen'], width=2)
+            )
             hover_dot.setVisible(False)
             pw.addItem(hover_dot)
             self.hover_dots.append(hover_dot)
 
-            hover_label = pg.TextItem(anchor=(0, 1), color=self.theme_colors['hover_text'], fill=self.theme_colors['hover_fill'])
+            hover_label = WaveformTextOverlay(
+                anchor=(0, 1), color=self.theme_colors['hover_text'], fill=self.theme_colors['hover_fill']
+            )
             hover_label.setVisible(False)
             pw.addItem(hover_label)
             self.hover_labels.append(hover_label)
@@ -595,28 +694,32 @@ class _WindowLifecycleMixin:
             )
             self.mouse_move_proxies.append(mouse_proxy)
 
-            measure_line = pg.PlotDataItem(
+            measure_line = WaveformPolylineOverlay(
                 pen=pg.mkPen(self.theme_colors['measurement'], width=2, style=Qt.PenStyle.DashLine)
             )
             measure_line.setZValue(30)
             pw.addItem(measure_line)
             self.measurement_lines.append(measure_line)
 
-            measure_dots = pg.ScatterPlotItem(
-                size=12,
-                pen=pg.mkPen(self.theme_colors['hover_pen'], width=2),
+            measure_dots = WaveformScatterOverlay(
+                size=12, pen=pg.mkPen(self.theme_colors['hover_pen'], width=2)
             )
             measure_dots.setZValue(31)
             pw.addItem(measure_dots)
             self.measurement_dots.append(measure_dots)
 
             pw.scene().sigMouseClicked.connect(lambda event, idx=i: self.handle_measurement_click(event, idx))
+            if hasattr(pw, "sigTimeOverviewActivated"):
+                pw.sigTimeOverviewActivated.connect(
+                    lambda idx=i: self.follow_latest_from_overview(idx)
+                )
 
             self.plot_widgets.append(pw)
             self.plot_splitter.addWidget(pw)
 
         for plot_idx in range(3):
             self._apply_plot_mode_visuals(plot_idx)
+        self._install_plot_paint_probes()
             
         plot_panel = QWidget()
         plot_panel_layout = QVBoxLayout(plot_panel)
@@ -634,9 +737,20 @@ class _WindowLifecycleMixin:
         plot_title.setObjectName("plotTitle")
         plot_toolbar.addSpacing(12)
         plot_toolbar.addWidget(plot_title)
+        plot_toolbar.addSpacing(10)
+        self.lbl_plot_state = QLabel("跟随 · 自动全屏")
+        self.lbl_plot_state.setObjectName("fieldCaption")
+        self.lbl_plot_state.setToolTip(
+            "当前活动波形视图状态：跟随/历史/冻结 · 是否归一化 · 纵轴模式。\n"
+            "暂停/继续：空格；双击波形：恢复实时、跟随最新曲线并适配；\n"
+            "双击底部时间轴总览条：跟随最新数据（不改变当前时间跨度）；\n"
+            "右键波形可切换单次/自动居中或全屏；Ctrl+Z 撤销上一视图（最多 20 步）"
+        )
+        plot_toolbar.addWidget(self.lbl_plot_state)
         plot_toolbar.addStretch()
         plot_toolbar.addWidget(self.btn_freeze)
         plot_toolbar.addWidget(self.btn_canvas_adapt)
+        plot_toolbar.addWidget(self.btn_normalize)
         plot_toolbar.addWidget(self.btn_measure)
         plot_toolbar.addSpacing(10)
         plot_toolbar.addWidget(self.rad_map1)
@@ -705,6 +819,12 @@ class _WindowLifecycleMixin:
         
         bottom_bar.addWidget(self.lbl_led)
         bottom_bar.addWidget(self.lbl_status_text)
+        self.lbl_probe_info = QLabel("")
+        self.lbl_probe_info.setStyleSheet(
+            "color: #8b949e; font-family: 'Consolas'; font-size: 11px;"
+        )
+        self.lbl_probe_info.setToolTip("探针信息：目标电压 / 芯片 ID")
+        bottom_bar.addWidget(self.lbl_probe_info)
         bottom_bar.addSpacing(20)
         bottom_bar.addWidget(self.flash_status_widget)
         
@@ -716,6 +836,10 @@ class _WindowLifecycleMixin:
         main_widget.setLayout(layout)
         self.setCentralWidget(main_widget)
         self._set_flash_progress("idle")
+        try:
+            self._refresh_plot_status()
+        except Exception:
+            pass
 
     def create_new_debug_tab(self, name=None):
         if len(self.debug_trees) >= 3:

@@ -10,6 +10,7 @@ from ..common import (
     QMutexLocker,
     QPushButton,
     QTimer,
+    SampleBuffer,
     SampleHistoryWriter,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -101,6 +102,8 @@ class _WindowWorkspaceMixin:
             return
         state = {
             "plot_paths": [list(paths) for paths in self.plot_active_paths],
+            "plot_y_modes": list(getattr(self, "plot_y_modes", ["auto_full"] * 3)),
+            "plot_normalize": bool(getattr(self, "plot_normalize_enabled", False)),
             "main_splitter": self.main_splitter.sizes(),
             "plot_splitter": self.plot_splitter.sizes(),
             "wave_hz_index": self.wave_hz_combo.currentIndex(),
@@ -184,7 +187,26 @@ class _WindowWorkspaceMixin:
                 self._curve_color(path)
         self._rebuild_sampling_channels_from_bindings(db_rows)
         self.refresh_ui_channel_bar()
+        saved_y_modes = state.get("plot_y_modes")
+        if isinstance(saved_y_modes, list):
+            for idx in range(3):
+                if idx < len(saved_y_modes) and saved_y_modes[idx] in (
+                    "auto_full", "auto_center", "fixed_full", "fixed_center", "free"
+                ):
+                    self.plot_y_modes[idx] = saved_y_modes[idx]
+        normalize = bool(state.get("plot_normalize", False))
+        self.plot_normalize_enabled = normalize
+        button = getattr(self, "btn_normalize", None)
+        if button is not None:
+            button.blockSignals(True)
+            button.setChecked(normalize)
+            button.blockSignals(False)
         self.reset_canvas_adapt_ranges()
+        if hasattr(self, "_refresh_plot_status"):
+            try:
+                self._refresh_plot_status()
+            except Exception:
+                pass
         if self.ch_paths:
             self.restart_sampling_thread()
 
@@ -207,6 +229,8 @@ class _WindowWorkspaceMixin:
                     except Exception:
                         pass
                     curves.pop(path, None)
+                    try: self._remove_plot_band(plot_idx, path)
+                    except Exception: pass
 
         requested_paths = []
         for paths in self.plot_active_paths:
@@ -230,8 +254,8 @@ class _WindowWorkspaceMixin:
         self.ch_paths = valid_paths
         self.ch_types = valid_types
         self.ch_addrs = valid_addrs
-        self.ch_buffers = [[] for _path in valid_paths]
-        self.ch_time_stamps = [[] for _path in valid_paths]
+        self.ch_buffers = [SampleBuffer() for _path in valid_paths]
+        self.ch_time_stamps = [SampleBuffer() for _path in valid_paths]
 
         valid_set = set(valid_paths)
         for curves in self.plot_curves_dict:
@@ -374,11 +398,21 @@ class _WindowWorkspaceMixin:
         """Drop in-memory waveforms/timestamps and restart the relative time base."""
         with QMutexLocker(self.buffer_mutex):
             for index in range(len(self.ch_buffers)):
-                self.ch_buffers[index] = []
-                self.ch_time_stamps[index] = []
+                self.ch_buffers[index] = SampleBuffer()
+                self.ch_time_stamps[index] = SampleBuffer()
+        for plot_idx in range(3):
+            try:
+                self._clear_plot_bands(plot_idx)
+            except Exception:
+                pass
         self.start_time = time.time()
         self.history_last_saved_ms = {}
         self.latest_values.clear()
+        if hasattr(self, "_clear_plot_undo"):
+            try:
+                self._clear_plot_undo()
+            except Exception:
+                pass
         try:
             self.clear_measurements()
         except Exception:

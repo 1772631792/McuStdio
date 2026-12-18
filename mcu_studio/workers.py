@@ -18,6 +18,7 @@ from .core import (
     connect_openocd_tcl,
     decode_openocd_memory_response,
     decode_sample_value,
+    infer_scalar_from_type_name,
     jlink_dll_path,
     launch_openocd,
     receive_tcl_response,
@@ -89,6 +90,31 @@ def build_contiguous_read_blocks(channels, max_bytes=256):
                 continue
         blocks.append([start, end, [channel]])
     return [(start, end - start, members) for start, end, members in blocks]
+
+
+def read_jlink_blocks(jlink, read_blocks):
+    """Read channels as aligned 32-bit words and decode them into a packet.
+
+    Byte-wise block reads can tear a float/int when the target updates it
+    between byte transactions; aligned word reads are atomic per 32-bit word.
+    """
+    packet = {}
+    for block_start, block_size, members in read_blocks:
+        aligned_start = int(block_start) & ~0x3
+        aligned_end = (int(block_start) + int(block_size) + 3) & ~0x3
+        word_count = (aligned_end - aligned_start) // 4
+        words = jlink.memory_read32(aligned_start, word_count)
+        if not words or len(words) < word_count:
+            raise RuntimeError("J-Link contiguous read returned too few words")
+        block = b"".join(
+            int(word & 0xFFFFFFFF).to_bytes(4, "little")
+            for word in words[:word_count]
+        )
+        for channel in members:
+            offset = channel["addr"] - aligned_start
+            raw = int.from_bytes(block[offset:offset + channel["width"]], "little")
+            packet[channel["ch_idx"]] = decode_sample_value(raw, channel)
+    return packet
 
 class ElfFlashWorker(QThread):
     """Run J-Link Commander and reconnect without blocking the Qt GUI."""
@@ -547,6 +573,48 @@ class SampleHistoryWriter(QThread):
         return self.wait(max(0, int(wait_ms)))
 
 
+class HistoryClearWorker(QThread):
+    """Stop history writing, delete stored rows and VACUUM the DB off the UI thread."""
+
+    finished_signal = pyqtSignal(int, str)
+
+    def __init__(self, database_path, profile_id, writer=None):
+        super().__init__()
+        self.database_path = str(database_path)
+        self.profile_id = int(profile_id)
+        self.writer = writer
+
+    def run(self):
+        removed = 0
+        error = ""
+        try:
+            if self.writer is not None:
+                try:
+                    self.writer.stop(wait_ms=1500)
+                except Exception:  # noqa: BLE001
+                    pass
+            connection = sqlite3.connect(self.database_path, timeout=30.0)
+            try:
+                connection.execute("PRAGMA journal_mode=DELETE")
+                cursor = connection.execute(
+                    "SELECT COUNT(*) FROM sample_history WHERE profile_id=?",
+                    (self.profile_id,),
+                )
+                row = cursor.fetchone()
+                removed = int(row[0]) if row else 0
+                connection.execute(
+                    "DELETE FROM sample_history WHERE profile_id=?",
+                    (self.profile_id,),
+                )
+                connection.commit()
+                connection.execute("VACUUM")
+            finally:
+                connection.close()
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+        self.finished_signal.emit(int(removed), str(error))
+
+
 class HighSpeedSamplingWorker(QThread):
     data_received = pyqtSignal(list)
     link_lost = pyqtSignal(str)
@@ -580,16 +648,15 @@ class HighSpeedSamplingWorker(QThread):
             if self.elf_db and not path.startswith(("0x", "0X")):
                 try: info = self.elf_db.resolve(path)[1]
                 except Exception: pass
-            norm_type = v_type.replace("_t", "").strip().lower()
-            inferred_width = 1 if "int8" in norm_type or "char" in norm_type else (2 if "int16" in norm_type else 4)
+            inferred_width, inferred_float, inferred_signed = infer_scalar_from_type_name(v_type)
             width = scalar_size(info) if info else inferred_width
             if width not in (1, 2, 4, 8):
                 width = inferred_width
             encoding = int(info.get("encoding", 0) or 0) if info else 0
             parsed_channels.append({
                 'ch_idx': ch_idx, 'addr': addr_int, 'width': width, 
-                'is_float': encoding == 0x04 if info else "float" in norm_type,
-                'is_signed': encoding in (0x05, 0x06) if info else "int" in norm_type and "uint" not in norm_type,
+                'is_float': encoding == 0x04 if info else inferred_float,
+                'is_signed': encoding in (0x05, 0x06) if info else inferred_signed,
                 'byte_read': (width == 2 and addr_int % 2 != 0) or (width >= 4 and addr_int % 4 != 0),
             })
         read_blocks = build_contiguous_read_blocks(parsed_channels)
@@ -668,22 +735,7 @@ class HighSpeedSamplingWorker(QThread):
                 if self.jlink:
                     try:
                         with self.jlink_lock:
-                            for block_start, block_size, members in read_blocks:
-                                if len(members) > 1:
-                                    block = bytes(self.jlink.memory_read8(block_start, block_size))
-                                    if len(block) < block_size:
-                                        raise RuntimeError("J-Link contiguous read returned too few bytes")
-                                    for c in members:
-                                        offset = c['addr'] - block_start
-                                        raw = int.from_bytes(block[offset:offset + c['width']], "little")
-                                        packet[c['ch_idx']] = decode_sample_value(raw, c)
-                                    continue
-                                c = members[0]
-                                if c['width'] == 1: raw = self.jlink.memory_read8(c['addr'], 1)[0]
-                                elif c['width'] == 2: raw = self.jlink.memory_read16(c['addr'], 1)[0]
-                                elif c['width'] == 4: raw = self.jlink.memory_read32(c['addr'], 1)[0]
-                                else: raw = int.from_bytes(bytes(self.jlink.memory_read8(c['addr'], c['width'])), "little")
-                                packet[c['ch_idx']] = decode_sample_value(raw, c)
+                            packet = read_jlink_blocks(self.jlink, read_blocks)
                         self.is_link_alive = True
                     except Exception as exc:
                         self.is_link_alive = False

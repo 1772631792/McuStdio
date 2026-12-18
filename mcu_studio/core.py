@@ -495,6 +495,33 @@ def jlink_dll_path(jlink_dir):
     return path
 
 
+def infer_scalar_from_type_name(v_type):
+    """Fallback width/float/sign when DWARF type info is unavailable.
+
+    Handles 64-bit types (double / long long / int64) correctly instead of
+    reading them as 4 bytes, and treats "unsigned" spellings as unsigned.
+    """
+    normalized = str(v_type or "").replace("_t", "").strip().lower()
+    width = 4
+    if (
+        "double" in normalized or "float64" in normalized
+        or "long long" in normalized or "longlong" in normalized
+        or "int64" in normalized or "uint64" in normalized
+    ):
+        width = 8
+    elif "int16" in normalized or "short" in normalized or "half" in normalized:
+        width = 2
+    elif "int8" in normalized or "char" in normalized or "bool" in normalized:
+        width = 1
+    is_float = "float" in normalized or "double" in normalized
+    is_signed = (
+        "int" in normalized
+        and "uint" not in normalized
+        and "unsigned" not in normalized
+    )
+    return width, is_float, is_signed
+
+
 def decode_sample_value(raw_value, channel):
     width = channel["width"]
     if channel["is_float"]:

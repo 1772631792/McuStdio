@@ -43,6 +43,7 @@ from ..core import (
     discover_jlink_directories,
     discover_openocd_executables,
     discover_openocd_configs,
+    infer_scalar_from_type_name,
     jlink_dll_path,
     launch_openocd,
     receive_tcl_response,
@@ -52,7 +53,7 @@ from ..core import (
     validate_openocd_config,
 )
 from ..workers import (BackendCloseWorker, BackendReconnectWorker, DebuggerDiscoveryWorker,
-                      ElfFlashWorker, ElfParseWorker,
+                      ElfFlashWorker, ElfParseWorker, HistoryClearWorker,
                       HighSpeedSamplingWorker, LowSpeedReadWorker, OpenOcdFlashWorker,
                       SampleHistoryWriter, VariableWriteWorker)
 from ..spectrum import (DEFAULT_FFT_SETTINGS, WINDOW_LABELS, analyze_spectrum,

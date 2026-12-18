@@ -116,7 +116,7 @@ class _WindowVariablesMixin:
         elif export_action is not None and act == export_action:
             self.export_variable_csv(path)
         elif act == history_action:
-            self.clear_saved_history()
+            self.clear_saved_history(background=True)
         elif slider_action is not None and act == slider_action:
             if inline_slider:
                 self.configure_inline_slider(tree, item, inline_slider)

@@ -375,7 +375,7 @@ class _WindowLifecycleMixin:
         self.btn_canvas_adapt = QPushButton("适配")
         self.btn_canvas_adapt.setProperty("plotTool", True)
         self.btn_canvas_adapt.setToolTip("立即按当前时间窗内的数据适配纵轴范围")
-        self.btn_canvas_adapt.clicked.connect(self.start_canvas_auto_adapt)
+        self.btn_canvas_adapt.clicked.connect(lambda: self.start_canvas_auto_adapt())
 
         self.btn_measure = QPushButton("测量")
         self.btn_measure.setProperty("plotTool", True)

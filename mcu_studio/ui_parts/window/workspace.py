@@ -4,6 +4,7 @@ from ..common import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    HistoryClearWorker,
     QHBoxLayout,
     QLabel,
     QMutexLocker,
@@ -24,6 +25,9 @@ from ..widgets import (
     QComboBox,
     QMessageBox,
 )
+
+
+_HISTORY_CLEAR_WORKERS = set()
 
 
 def build_merged_csv_rows(snapshots):
@@ -366,19 +370,80 @@ class _WindowWorkspaceMixin:
         writer.error_signal.connect(self._history_write_failed)
         writer.start()
 
-    def clear_saved_history(self, confirm=True, notify=True):
-        """Clear stored waveform history for the active profile and shrink the DB."""
+    def clear_live_sample_cache(self):
+        """Drop in-memory waveforms/timestamps and restart the relative time base."""
+        with QMutexLocker(self.buffer_mutex):
+            for index in range(len(self.ch_buffers)):
+                self.ch_buffers[index] = []
+                self.ch_time_stamps[index] = []
+        self.start_time = time.time()
+        self.history_last_saved_ms = {}
+        self.latest_values.clear()
+        try:
+            self.clear_measurements()
+        except Exception:
+            pass
+        try:
+            self.reset_canvas_adapt_ranges()
+        except Exception:
+            pass
+
+    def _history_clear_finished(self, removed, error):
+        self._history_clear_in_progress = False
+        if not getattr(self, "_closing_for_config", False):
+            try:
+                self._start_history_writer()
+            except Exception as exc:
+                error = error or str(exc)
+        if error:
+            if hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setText("清空历史采样数据失败")
+                self.lbl_status_text.setToolTip(error)
+        elif hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(
+                f"历史采样数据已清空（{int(removed):,} 条），数据库已压缩"
+            )
+            self.lbl_status_text.setToolTip("已同时清空当前屏幕与内存中的采样数据")
+
+    def clear_saved_history(self, confirm=True, notify=True, background=False):
+        """Clear stored waveform history and in-memory samples for the active profile."""
         if confirm:
             answer = QMessageBox.question(
                 self,
                 "清空历史采样数据",
-                "将删除当前配置档保存在数据库中的波形/采样历史数据，并压缩数据库文件。\n\n"
-                "当前屏幕上的实时波形、变量配置和绑定关系都会保留；此操作不可撤销。\n\n确定继续吗？",
+                "将删除当前配置档保存在数据库中的波形/采样历史，清空当前屏幕与内存中的采样数据，并压缩数据库文件。\n\n"
+                "配置档、变量绑定、滑条设置和调试后端连接都会保留；此操作不可撤销。\n\n确定继续吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return None
+        self.clear_live_sample_cache()
+        if background:
+            if getattr(self, "_history_clear_in_progress", False):
+                return None
+            self._history_clear_in_progress = True
+            worker = HistoryClearWorker(
+                self.db.path,
+                self.db.active_profile_id,
+                getattr(self, "history_writer", None),
+            )
+            self._history_clear_worker = worker
+            _HISTORY_CLEAR_WORKERS.add(worker)
+            worker.finished_signal.connect(self._history_clear_finished)
+
+            def _cleanup(source=worker):
+                _HISTORY_CLEAR_WORKERS.discard(source)
+                if getattr(self, "_history_clear_worker", None) is source:
+                    self._history_clear_worker = None
+                source.deleteLater()
+
+            worker.finished.connect(_cleanup)
+            worker.start()
+            if notify and hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setText("正在后台清空历史采样数据…")
+            return None
+
         writer = getattr(self, "history_writer", None)
         if writer is not None:
             writer.stop(wait_ms=1500)
@@ -394,8 +459,8 @@ class _WindowWorkspaceMixin:
             QMessageBox.information(
                 self,
                 "历史采样数据已清空",
-                f"已删除当前配置档的 {removed:,} 条历史采样记录，并压缩数据库文件。\n"
-                "当前屏幕波形不受影响，后续采样将继续记录。",
+                f"已删除当前配置档的 {removed:,} 条历史采样记录并压缩数据库，"
+                "当前屏幕与内存中的采样数据已清空。",
             )
         return removed
 

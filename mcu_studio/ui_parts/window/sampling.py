@@ -7,6 +7,7 @@ from ..common import (
     QTimer,
     QTreeWidgetItem,
     Qt,
+    infer_scalar_from_type_name,
     math,
     re,
     scalar_size,
@@ -40,7 +41,7 @@ class _WindowSamplingMixin:
                 self.ch_buffers[i] = self.ch_buffers[i][-25000:]
                 self.ch_time_stamps[i] = self.ch_time_stamps[i][-25000:]
         del locker
-        if history_rows:
+        if history_rows and not getattr(self, "_history_clear_in_progress", False):
             self.history_writer.submit(history_rows)
 
     def _history_write_failed(self, error):
@@ -203,8 +204,7 @@ class _WindowSamplingMixin:
             type_info = self.type_info_for_path(path)
             size = scalar_size(type_info) if type_info is not None else 0
             if not size:
-                norm_type = v_type.replace("_t", "").strip().lower()
-                size = 1 if "int8" in norm_type or "char" in norm_type else (2 if "int16" in norm_type else 4)
+                size, _is_float, _is_signed = infer_scalar_from_type_name(v_type)
             read_key = (absolute_address, size)
             candidates.append(
                 ((t_idx, path), (item, read_key, type_info, v_type, cell_widget),
@@ -245,13 +245,12 @@ class _WindowSamplingMixin:
         if type_info is not None and scalar_size(type_info):
             value = cls.decode_value(data, type_info)
             return f"{value:.4f}" if isinstance(value, float) else str(value)
-        norm_type = v_type.replace("_t", "").strip().lower()
-        raw = int.from_bytes(data, "little", signed=False)
-        if "float" in norm_type and len(data) == 4:
-            return f"{struct.unpack('<f', data)[0]:.4f}"
-        signed = "int" in norm_type and "uint" not in norm_type
-        value = int.from_bytes(data, "little", signed=signed)
-        return str(value if signed else raw)
+        _width, is_float, is_signed = infer_scalar_from_type_name(v_type)
+        if is_float and len(data) in (4, 8):
+            value = struct.unpack("<f" if len(data) == 4 else "<d", data)[0]
+            return f"{value:.4f}"
+        value = int.from_bytes(data, "little", signed=is_signed)
+        return str(value)
 
     def _finish_low_speed_read(self, results, error):
         worker = self.low_speed_worker
@@ -276,12 +275,15 @@ class _WindowSamplingMixin:
                     if isinstance(value, (int, float, bool)):
                         self.latest_values[path] = float(value)
                 else:
-                    normalized = v_type.replace("_t", "").strip().lower()
-                    if "float" in normalized and len(data) == 4:
-                        self.latest_values[path] = struct.unpack("<f", data)[0]
+                    _width, is_float, is_signed = infer_scalar_from_type_name(v_type)
+                    if is_float and len(data) in (4, 8):
+                        self.latest_values[path] = struct.unpack(
+                            "<f" if len(data) == 4 else "<d", data
+                        )[0]
                     else:
-                        signed = "int" in normalized and "uint" not in normalized
-                        self.latest_values[path] = int.from_bytes(data, "little", signed=signed)
+                        self.latest_values[path] = int.from_bytes(
+                            data, "little", signed=is_signed
+                        )
                 for slider_widget in self._inline_sliders_for_path(path):
                     slider_widget.update_from_target(self.latest_values.get(path))
                 if cell_widget is None:

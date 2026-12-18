@@ -220,9 +220,14 @@ class _WindowPlotMixin:
         return best
 
     def handle_measurement_click(self, event, plot_idx):
-        if (not self.measurement_mode or self.layout_switching
-                or self.plot_modes[plot_idx] != "time"
-                or event.button() != Qt.MouseButton.LeftButton):
+        if event.button() != Qt.MouseButton.LeftButton or self.layout_switching:
+            return
+        if getattr(event, "double", lambda: False)():
+            self.start_canvas_auto_adapt(quiet=True)
+            event.accept()
+            return
+        if (not self.measurement_mode
+                or self.plot_modes[plot_idx] != "time"):
             return
         pw = self.plot_widgets[plot_idx]
         if pw.isHidden() or not pw.isVisible():
@@ -972,8 +977,12 @@ class _WindowPlotMixin:
         self.fft_summary_items[plot_idx].setVisible(True)
         self._position_fft_summary(plot_idx)
 
-    def start_canvas_auto_adapt(self):
+    def start_canvas_auto_adapt(self, quiet=False):
         if not any(self.ch_paths):
+            if quiet:
+                if hasattr(self, "lbl_status_text"):
+                    self.lbl_status_text.setText("双击自适应：请先把变量绑定到波形通道")
+                return
             QMessageBox.information(self, "一键自适应画布", "请先把至少一个变量绑定到波形通道。")
             return
         self.finish_canvas_auto_adapt()
@@ -1410,7 +1419,7 @@ class _WindowPlotMixin:
         elif chosen == export_action:
             self.export_variable_csv()
         elif chosen == clear_history_action:
-            self.clear_saved_history()
+            self.clear_saved_history(background=True)
 
     def set_plot_channel_visible(self, path, plot_idx, visible):
         active_paths = self.plot_active_paths[plot_idx]

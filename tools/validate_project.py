@@ -145,10 +145,13 @@ def validate_imports_and_elf_helpers() -> None:
             self.calls = []
             self.worker = None
 
-        def memory_read8(self, address, count):
+        def memory_read32(self, address, count):
             self.calls.append((address, count))
             self.worker.running = False
             return [0] * count
+
+        def memory_read8(self, address, count):
+            raise AssertionError("merged blocks must use aligned 32-bit reads")
 
     fake_link = FakeJLink()
     batch_config = core.ProjectConfig()
@@ -164,12 +167,14 @@ def validate_imports_and_elf_helpers() -> None:
     fake_link.worker = batch_worker
     batch_worker.run()
     check(
-        fake_link.calls == [(0x20000000, 8)],
-        "J-Link worker executes one DLL read for adjacent waveform variables",
+        fake_link.calls == [(0x20000000, 2)],
+        "J-Link worker executes one aligned 32-bit DLL read for adjacent waveform variables",
     )
 
     class BusyJLink:
         def memory_read32(self, _address, _count):
+            raise RuntimeError("J-Link is already in use by another application")
+        def memory_read8(self, _address, _count):
             raise RuntimeError("J-Link is already in use by another application")
 
     busy_worker = workers.HighSpeedSamplingWorker(

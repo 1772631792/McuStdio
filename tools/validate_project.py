@@ -329,13 +329,19 @@ def validate_imports_and_elf_helpers() -> None:
             login.adapter_speed_combo.findData(8000)
         )
         selected_speed = login._selected_adapter_speed()
+        login.driver_mode_combo.setCurrentIndex(1)
+        openocd_default_label = login.adapter_speed_combo.itemText(0)
+        login.driver_mode_combo.setCurrentIndex(0)
+        jlink_default_label = login.adapter_speed_combo.itemText(0)
         login.adapter_speed_combo.setCurrentIndex(0)
         check(
             not hasattr(login, "probe_serial_edit")
             and not hasattr(login, "adapter_speed_edit")
             and default_speed == 0
             and selected_speed == 8000
-            and login.adapter_speed_combo.findData(12000) >= 0,
+            and login.adapter_speed_combo.findData(12000) >= 0
+            and "4 MHz" in jlink_default_label
+            and "1 MHz" in openocd_default_label,
             "configuration uses automatic probe selection with default adapter speed and optional faster presets",
         )
         hinted = login._friendly_openocd_error(

@@ -355,6 +355,18 @@ class LoginConfigDialog(QDialog):
 
     def toggle_engine_fields(self):
         is_jlink = (self.driver_mode_combo.currentIndex() == 0)
+        self.adapter_speed_combo.setItemText(
+            0,
+            "默认（推荐，4 MHz）" if is_jlink else "默认（推荐，1 MHz）",
+        )
+        self.adapter_speed_combo.setToolTip(
+            (
+                "J-Link 默认连接速度 4 MHz；正常使用无需修改。\n"
+                if is_jlink else
+                "OpenOCD 默认适配器速度 1 MHz（跟随配置文件）；正常使用无需修改。\n"
+            )
+            + "需要更快下载或采样时可选择 1/2/4/8/12 MHz，速度过高可能导致连接不稳定。"
+        )
         self.jlink_dir_edit.setEnabled(is_jlink)
         self.btn_jl_dir.setEnabled(is_jlink)
         self.btn_detect_jlink.setEnabled(is_jlink)

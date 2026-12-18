@@ -25,7 +25,7 @@ from .core import (
     decode_sample_value,
     elf_flash_segments,
     infer_scalar_from_type_name,
-    jlink_connection_options,
+    jlink_connect_speed_khz,
     jlink_dll_path,
     launch_openocd,
     receive_tcl_response,
@@ -486,7 +486,7 @@ class ElfFlashWorker(QThread):
     finished_signal = pyqtSignal(bool, str, object)
 
     def __init__(self, commander, jlink_dir, elf_path, flash_device, connect_device,
-                 parent=None, skip_if_same=False, connect_speed_khz=4000, serial=""):
+                 parent=None, skip_if_same=False, connect_speed_khz=4000):
         super().__init__(parent)
         self.commander = commander
         self.jlink_dir = jlink_dir
@@ -498,17 +498,12 @@ class ElfFlashWorker(QThread):
             self.connect_speed_khz = max(1, int(connect_speed_khz or 4000))
         except (TypeError, ValueError):
             self.connect_speed_khz = 4000
-        serial_text = str(serial or "").strip()
-        self.serial_no = int(serial_text) if serial_text.isdigit() else None
 
     def _reconnect_without_reset(self):
         if pylink is None: return None
         dll_file = jlink_dll_path(self.jlink_dir)
         link = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
-        if self.serial_no is not None:
-            link.open(serial_no=self.serial_no)
-        else:
-            link.open()
+        link.open()
         link.set_tif(pylink.enums.JLinkInterfaces.SWD)
         link.connect(self.connect_device, speed=self.connect_speed_khz)
         return link
@@ -524,10 +519,7 @@ class ElfFlashWorker(QThread):
         try:
             dll_file = jlink_dll_path(self.jlink_dir)
             link = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
-            if self.serial_no is not None:
-                link.open(serial_no=self.serial_no)
-            else:
-                link.open()
+            link.open()
             link.set_tif(pylink.enums.JLinkInterfaces.SWD)
             link.connect(self.connect_device, speed=self.connect_speed_khz)
             for address, data in segments:
@@ -764,13 +756,10 @@ class BackendReconnectWorker(QThread):
                 if pylink is None:
                     raise RuntimeError("缺少 pylink-square，无法连接 J-Link")
                 dll_file = jlink_dll_path(self.config.jlink_dll_dir)
-                serial_no, speed_khz = jlink_connection_options(self.config)
+                speed_khz = jlink_connect_speed_khz(self.config)
                 backend = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
                 with self.jlink_lock:
-                    if serial_no is not None:
-                        backend.open(serial_no=serial_no)
-                    else:
-                        backend.open()
+                    backend.open()
                     backend.set_tif(pylink.enums.JLinkInterfaces.SWD)
                     backend.connect(self.config.jlink_connect_device, speed=speed_khz)
             self.finished_signal.emit(True, "", backend)

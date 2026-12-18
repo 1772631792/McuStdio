@@ -13,7 +13,7 @@ from ..common import (
     decode_cpuid,
     elf_firmware_fingerprint,
     format_probe_chip,
-    jlink_connection_options,
+    jlink_connect_speed_khz,
     json,
     os,
     parse_target_voltage,
@@ -135,7 +135,6 @@ class _WindowBackendMixin:
     def _refresh_probe_info(self):
         cpuid = None
         voltage = None
-        serial = ""
         source = ""
         if self.config.backend_mode == "JLINK":
             link = getattr(self, "jlink_native_instance", None)
@@ -154,10 +153,6 @@ class _WindowBackendMixin:
                         cpuid = decode_cpuid(words[0])
                 except Exception:
                     pass
-                try:
-                    serial = str(link.serial_number or "")
-                except Exception:
-                    serial = ""
                 source = "J-Link"
         elif getattr(self, "openocd_link_alive", False):
             log_text = self._openocd_probe_log_text()
@@ -176,15 +171,12 @@ class _WindowBackendMixin:
             except Exception:
                 pass
             source = "OpenOCD"
-        if not serial:
-            serial = str(getattr(self.config, "probe_serial", "") or "")
         if cpuid and cpuid.get("raw") in ("0x00000000", "0xFFFFFFFF"):
             cpuid = None
         self.probe_info = {
             "chip": format_probe_chip(cpuid) if cpuid else "",
             "cpuid": cpuid,
             "voltage": voltage,
-            "serial": serial,
             "source": source,
         }
         label = getattr(self, "lbl_probe_info", None)
@@ -209,8 +201,6 @@ class _WindowBackendMixin:
             tips.append(f"目标电压：{voltage:.2f} V")
         elif source:
             tips.append("目标电压：当前探针/日志未提供")
-        if serial:
-            tips.append(f"探针序列号：{serial}")
         if source:
             tips.append(f"后端：{source}")
         label.setToolTip("\n".join(tips))
@@ -279,7 +269,7 @@ class _WindowBackendMixin:
         self._set_flash_progress("running", details=elf_path)
         skip_if_same = self._firmware_matches_last_flash()
         self._pending_flash_fingerprint = self._current_elf_fingerprint()
-        serial_no, speed_khz = jlink_connection_options(self.config)
+        speed_khz = jlink_connect_speed_khz(self.config)
         self.flash_sequence_active = True
         self.backend_suspended = True
         self.variable_write_worker.cancel_pending()
@@ -289,7 +279,7 @@ class _WindowBackendMixin:
         self.variable_write_worker.update_jlink(None)
         self.pending_flash_args = (
             commander, jlink_dir, elf_path, device, self.config.jlink_connect_device,
-            skip_if_same, speed_khz, "" if serial_no is None else str(serial_no),
+            skip_if_same, speed_khz,
         )
         if old_link:
             self._close_native_link_async(old_link, next_action="flash")

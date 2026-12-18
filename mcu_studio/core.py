@@ -535,39 +535,13 @@ def validate_openocd_config(config):
     }
 
 
-def normalize_probe_serial(value, family="openocd"):
-    """Validate a probe serial/selection string for the selected backend."""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if str(family).lower() == "jlink":
-        if not re.fullmatch(r"\d+", text):
-            raise ValueError("J-Link 序列号必须是十进制整数")
-        serial = int(text)
-        if not 1 <= serial <= 0xFFFFFFFF:
-            raise ValueError("J-Link 序列号超出范围（1..4294967295）")
-        return str(serial)
-    if len(text) > 128 or not re.fullmatch(r"[A-Za-z0-9 _.:-]+", text):
-        raise ValueError("探针序列号只能包含 1..128 个字母、数字、空格或 _.:-")
-    return text
-
-
-def jlink_connection_options(config):
-    """Return ``(serial_no, speed_khz)`` for native J-Link connections."""
-    raw_serial = str(getattr(config, "probe_serial", "") or "").strip()
-    serial_no = None
-    if raw_serial:
-        try:
-            serial_no = int(normalize_probe_serial(raw_serial, "jlink"))
-        except (TypeError, ValueError):
-            serial_no = None
+def jlink_connect_speed_khz(config):
+    """Return the configured native J-Link interface speed in kHz."""
     try:
         speed = int(getattr(config, "adapter_speed_khz", 0) or 0)
     except (TypeError, ValueError):
         speed = 0
-    if speed <= 0:
-        speed = 4000
-    return serial_no, speed
+    return speed if speed > 0 else 4000
 
 
 def file_sha256(path, chunk_size=1024 * 1024):
@@ -1247,7 +1221,6 @@ class ProjectConfig:
         self.jlink_device = "Cortex-M0+" 
         self.jlink_connect_device = "Cortex-M0+"
         self.adapter_speed_khz = 0
-        self.probe_serial = ""
         self.openocd_host = "127.0.0.1"
         self.tcl_port = 6666
         self.show_log_window = False  
@@ -1273,10 +1246,6 @@ class ProjectConfig:
             "-c", "telnet port disabled",
             "-f", details["interface"],
         ))
-        serial = normalize_probe_serial(getattr(self, "probe_serial", ""), "openocd")
-        if serial:
-            serial_arg = f'"{serial}"' if " " in serial else serial
-            args.extend(("-c", f"adapter serial {serial_arg}"))
         args.extend(("-f", details["target"]))
         try:
             speed = int(getattr(self, "adapter_speed_khz", 0) or 0)

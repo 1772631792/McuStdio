@@ -324,6 +324,20 @@ def validate_imports_and_elf_helpers() -> None:
             and login.btn_profile_delete.width() == 36,
             "compact profile selector keeps the main profile undeletable",
         )
+        default_speed = login._selected_adapter_speed()
+        login.adapter_speed_combo.setCurrentIndex(
+            login.adapter_speed_combo.findData(8000)
+        )
+        selected_speed = login._selected_adapter_speed()
+        login.adapter_speed_combo.setCurrentIndex(0)
+        check(
+            not hasattr(login, "probe_serial_edit")
+            and not hasattr(login, "adapter_speed_edit")
+            and default_speed == 0
+            and selected_speed == 8000
+            and login.adapter_speed_combo.findData(12000) >= 0,
+            "configuration uses automatic probe selection with default adapter speed and optional faster presets",
+        )
         hinted = login._friendly_openocd_error(
             "LIBUSB_ERROR_NOT_SUPPORTED\nError: No J-Link device found"
         )
@@ -725,15 +739,17 @@ def validate_imports_and_elf_helpers() -> None:
         measurement_text = studio.lbl_measurement_result.text()
         check(
             studio.measurement_mode
-            and studio.is_frozen
+            and not studio.is_frozen
             and studio.btn_measure.text() == "测量中"
             and nearest == (25.5, 3.75, 0, "measure.second")
             and list(measurement_x) == [10.0, 25.5]
             and list(measurement_y) == [1.25, 3.75]
+            and studio.measurement_dots[0].isVisible()
+            and len(studio.measurement_dots[0].points) == 2
             and "Δt" in measurement_text
             and "+15.50 ms" in measurement_text
             and "ΔY" in measurement_text,
-            "two-point measurement renders snapped points and bottom-bar deltas",
+            "two-point measurement renders snapped markers and bottom-bar deltas without auto-pausing",
         )
         studio.toggle_measurement_mode(False)
         studio.ch_paths = []
@@ -750,7 +766,8 @@ def validate_imports_and_elf_helpers() -> None:
         )
         # Resume after the measurement test so the global Space assertions below
         # still start from the normal running state.
-        studio.toggle_freeze()
+        if studio.is_frozen:
+            studio.toggle_freeze()
         studio.db.save_var("multi_a", "float", 0, "0x20000000", 0)
         studio.db.save_var("multi_b", "float", 0, "0x20000004", 0)
         studio.inject_var_to_tree_ui("multi_a", "float", 0)
@@ -1048,15 +1065,9 @@ def validate_sampling_plan_and_flash_helpers() -> None:
     from mcu_studio.ui_parts.window import backend as backend_module
 
     check(
-        core.normalize_probe_serial(" 12345 ", "jlink") == "12345"
-        and core.normalize_probe_serial("ABC-123_45", "openocd") == "ABC-123_45"
-        and core.jlink_connection_options(
-            SimpleNamespace(probe_serial="777", adapter_speed_khz=1500)
-        ) == (777, 1500)
-        and core.jlink_connection_options(
-            SimpleNamespace(probe_serial="", adapter_speed_khz=0)
-        ) == (None, 4000),
-        "probe serial and adapter speed validate for both debug backends",
+        core.jlink_connect_speed_khz(SimpleNamespace(adapter_speed_khz=1500)) == 1500
+        and core.jlink_connect_speed_khz(SimpleNamespace(adapter_speed_khz=0)) == 4000,
+        "adapter speed selection drives native J-Link connect speed",
     )
     check(
         core.parse_target_voltage("Info : STLINK Target voltage: 3.31V") == 3.31
@@ -1071,13 +1082,15 @@ def validate_sampling_plan_and_flash_helpers() -> None:
     config.openocd_exe = str(PROJECT_ROOT / "runtime" / "OpenOCD" / "bin" / "openocd.exe")
     config.interface = "cmsis-dap.cfg"
     config.target = "stm32f0x.cfg"
-    config.probe_serial = "ABC 123"
     config.adapter_speed_khz = 2000
     openocd_args = config.get_openocd_args()
     check(
-        openocd_args[openocd_args.index('adapter serial "ABC 123"') - 1] == "-c"
-        and "adapter speed 2000" in openocd_args,
-        "OpenOCD launch arguments apply probe serial binding and adapter speed",
+        "adapter speed 2000" in openocd_args
+        and not any(
+            isinstance(argument, str) and "adapter serial" in argument
+            for argument in openocd_args
+        ),
+        "OpenOCD launch arguments apply the selected adapter speed",
     )
 
     items = [

@@ -31,7 +31,7 @@ from ..common import (
     __version__,
     FifoLock,
     connect_openocd_tcl,
-    jlink_connection_options,
+    jlink_connect_speed_khz,
     jlink_dll_path,
     json,
     normalize_fft_settings,
@@ -331,13 +331,10 @@ class _WindowLifecycleMixin:
             try:
                 if pylink is None: return
                 dll_file = jlink_dll_path(self.config.jlink_dll_dir)
-                serial_no, speed_khz = jlink_connection_options(self.config)
+                speed_khz = jlink_connect_speed_khz(self.config)
                 self.jlink_native_instance = pylink.JLink(lib=pylink.library.Library(dllpath=dll_file))
                 with self.jlink_lock:
-                    if serial_no is not None:
-                        self.jlink_native_instance.open(serial_no=serial_no)
-                    else:
-                        self.jlink_native_instance.open()
+                    self.jlink_native_instance.open()
                     self.jlink_native_instance.set_tif(pylink.enums.JLinkInterfaces.SWD)
                     self.jlink_native_instance.connect(self.config.jlink_connect_device, speed=speed_khz)
                 self._refresh_probe_info()
@@ -457,7 +454,9 @@ class _WindowLifecycleMixin:
         self.btn_measure = QPushButton("测量")
         self.btn_measure.setProperty("plotTool", True)
         self.btn_measure.setCheckable(True)
-        self.btn_measure.setToolTip("冻结波形后依次点击两个采样点，显示横轴与纵轴差值")
+        self.btn_measure.setToolTip(
+            "进入两点测量模式（不自动暂停，可用空格先暂停）；依次点击两个采样点显示横轴与纵轴差值"
+        )
         self.btn_measure.clicked.connect(self.toggle_measurement_mode)
         
         self.btn_disconnect = QPushButton("断开")

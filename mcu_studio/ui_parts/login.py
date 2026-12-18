@@ -11,7 +11,6 @@ from .common import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
-    QIntValidator,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -26,7 +25,6 @@ from .common import (
     discover_openocd_executables,
     jlink_dll_path,
     json,
-    normalize_probe_serial,
     os,
     pylink,
     re,
@@ -195,19 +193,21 @@ class LoginConfigDialog(QDialog):
         form.addRow(self.lbl_ocd_intf, self.h_ocd_intf)
         form.addRow(self.lbl_ocd_targ, self.h_ocd_targ)
 
-        self.probe_serial_edit = QLineEdit()
-        self.probe_serial_edit.setPlaceholderText("留空自动选择；多探针时填写探针序列号")
-        self.probe_serial_edit.setToolTip(
-            "多探针绑定时填写序列号：J-Link 为十进制序列号，OpenOCD 对应 adapter serial"
+        self.adapter_speed_combo = QComboBox()
+        for speed_khz, label in (
+            (0, "默认（推荐）"),
+            (1000, "1 MHz"),
+            (2000, "2 MHz"),
+            (4000, "4 MHz"),
+            (8000, "8 MHz"),
+            (12000, "12 MHz"),
+        ):
+            self.adapter_speed_combo.addItem(label, speed_khz)
+        self.adapter_speed_combo.setToolTip(
+            "SWD/JTAG 适配器速度：默认使用探针/配置文件速度，正常使用无需修改；\n"
+            "需要更快下载或采样时可选择更高频率，速度过高可能导致连接不稳定。"
         )
-        self.adapter_speed_edit = QLineEdit()
-        self.adapter_speed_edit.setPlaceholderText("自动/默认（0 表示沿用配置文件速度）")
-        self.adapter_speed_edit.setValidator(QIntValidator(0, 100000, self))
-        self.adapter_speed_edit.setToolTip(
-            "SWD/JTAG 适配器速度（kHz）：J-Link 用于 connect 速度，OpenOCD 写入 adapter speed"
-        )
-        form.addRow("探针序列号", self.probe_serial_edit)
-        form.addRow("适配器速度 (kHz)", self.adapter_speed_edit)
+        form.addRow("适配器速度", self.adapter_speed_combo)
 
         self.log_checkbox = QCheckBox("在独立窗口显示 OpenOCD 日志")
         self.lbl_openocd_reset_hint = QLabel("连接或重连 OpenOCD 可能复位 MCU")
@@ -705,9 +705,17 @@ class LoginConfigDialog(QDialog):
         if saved_targ: self._set_combo_config_value(self.target_combo, saved_targ)
         self.log_checkbox.setChecked(self.db.get_config("show_openocd_log", "0") == "1")
         self.ai_bridge_checkbox.setChecked(self.db.get_config("ai_bridge_enabled", "0") == "1")
-        self.probe_serial_edit.setText(self.db.get_config("probe_serial", "") or "")
-        saved_speed = str(self.db.get_config("adapter_speed_khz", "") or "").strip()
-        self.adapter_speed_edit.setText("" if saved_speed in ("", "0") else saved_speed)
+        try:
+            saved_speed = int(str(self.db.get_config("adapter_speed_khz", "0") or "0").strip() or "0")
+        except ValueError:
+            saved_speed = 0
+        speed_index = self.adapter_speed_combo.findData(saved_speed)
+        if speed_index < 0 and saved_speed > 0:
+            self.adapter_speed_combo.addItem(
+                f"{saved_speed / 1000:g} MHz", saved_speed
+            )
+            speed_index = self.adapter_speed_combo.count() - 1
+        self.adapter_speed_combo.setCurrentIndex(speed_index if speed_index >= 0 else 0)
 
     def open_ai_access_dialog(self):
         from .mcp_dialog import McpAccessDialog
@@ -721,22 +729,19 @@ class LoginConfigDialog(QDialog):
         self.btn_ai_copy.setText("已复制")
         QTimer.singleShot(2000, lambda: self.btn_ai_copy.setText("复制 MCP 配置"))
 
-    def _read_probe_options(self, family):
-        serial = normalize_probe_serial(self.probe_serial_edit.text().strip(), family)
-        raw_speed = self.adapter_speed_edit.text().strip()
+    def _selected_adapter_speed(self):
         try:
-            speed = int(raw_speed) if raw_speed else 0
-        except ValueError as exc:
-            raise ValueError("适配器速度必须是 0..100000 的整数 kHz") from exc
-        if not 0 <= speed <= 100000:
-            raise ValueError("适配器速度必须是 0..100000 的整数 kHz")
-        return serial, speed
+            speed = int(self.adapter_speed_combo.currentData() or 0)
+        except (TypeError, ValueError):
+            speed = 0
+        return max(0, min(100000, speed))
 
     def handle_connect(self):
         if hasattr(self, 'detect_timer'): self.detect_timer.stop()
         self.config.elf_path = self.elf_edit.text().strip()
         self.config.backend_mode = "JLINK" if self.driver_mode_combo.currentIndex() == 0 else "OPENOCD"
         self.config.theme_mode = "LIGHT" if self.theme_combo.currentIndex() == 1 else "DARK"
+        self.config.adapter_speed_khz = self._selected_adapter_speed()
 
         if not os.path.isfile(self.config.elf_path):
             QMessageBox.warning(self, "配置无效", f"找不到 ELF / AXF 文件：\n{self.config.elf_path or '(未设置)'}")
@@ -749,7 +754,6 @@ class LoginConfigDialog(QDialog):
             self.config.show_log_window = self.log_checkbox.isChecked()
 
             try:
-                self.config.probe_serial, self.config.adapter_speed_khz = self._read_probe_options("openocd")
                 validate_openocd_config(self.config)
             except Exception as exc:
                 message = self._friendly_openocd_error(exc)
@@ -767,7 +771,6 @@ class LoginConfigDialog(QDialog):
                 jlink_dll_path(self.config.jlink_dll_dir)
                 if not self.config.jlink_device or not self.config.jlink_connect_device:
                     raise ValueError("J-Link 芯片型号不能为空")
-                self.config.probe_serial, self.config.adapter_speed_khz = self._read_probe_options("jlink")
             except Exception as exc:
                 self.lbl_hardware_status.setText(f"J-Link 配置无效：{exc}")
                 QMessageBox.critical(self, "J-Link 配置无效", str(exc))
@@ -776,7 +779,6 @@ class LoginConfigDialog(QDialog):
         self.db.save_config("elf_path", self.config.elf_path)
         self.db.save_config("backend_mode", self.config.backend_mode)
         self.db.save_config("theme_mode", self.config.theme_mode)
-        self.db.save_config("probe_serial", self.config.probe_serial)
         self.db.save_config("adapter_speed_khz", str(self.config.adapter_speed_khz))
         self.db.save_config(
             "ai_bridge_enabled", "1" if self.ai_bridge_checkbox.isChecked() else "0"

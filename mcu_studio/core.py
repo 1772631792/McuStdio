@@ -544,6 +544,88 @@ def jlink_connect_speed_khz(config):
     return speed if speed > 0 else 4000
 
 
+FLASH_SPEED_KHZ = {
+    "stlink": 24000,
+    "jlink": 15000,
+    "cmsis-dap": 10000,
+}
+
+
+def flash_boost_speed_khz(config):
+    """Pick the temporary flash boost clock like EmberProbe does."""
+    try:
+        configured = int(getattr(config, "adapter_speed_khz", 0) or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    if configured > 0:
+        return configured
+    interface_name = os.path.basename(str(getattr(config, "interface", "") or "")).casefold()
+    if "stlink" in interface_name:
+        return FLASH_SPEED_KHZ["stlink"]
+    if "jlink" in interface_name:
+        return FLASH_SPEED_KHZ["jlink"]
+    if "cmsis-dap" in interface_name or "daplink" in interface_name:
+        return FLASH_SPEED_KHZ["cmsis-dap"]
+    return 0
+
+
+def jlink_flash_boost_khz(config):
+    """Flash boost target for the native J-Link Commander path."""
+    try:
+        configured = int(getattr(config, "adapter_speed_khz", 0) or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    return configured if configured > 0 else FLASH_SPEED_KHZ["jlink"]
+
+
+FLASH_BOOST_PROC = (
+    r"proc _mcu_flash_boost {khz} { "
+    r"if {$khz <= 0 || [catch { set t [target current]; "
+    r"expr {[$t cget -type] in {cortex_m hla_target} && "
+    r"[transport select] in {swd hla_swd dapdirect_swd}} } ok] || !$ok} { return 0 }; "
+    r"if {![regexp {(\d+)\s*kHz} [adapter speed] -> base] || $base >= $khz} { return 0 }; "
+    r"if {[catch {read_memory 0xE000ED00 32 1} expected]} { return 0 }; "
+    r"if {[catch {adapter speed $khz}] || [catch {read_memory 0xE000ED00 32 1} actual] "
+    r"|| $actual ne $expected} { catch {adapter speed $base}; return 0 }; "
+    r"if {![regexp {(\d+)\s*kHz} [adapter speed] -> now] || $now <= $base} { return 0 }; "
+    r"echo MCU_FLASH_SPEED=$now; return $base }; "
+)
+FLASH_SLOW_PROC = (
+    r"proc _mcu_flash_slow {} { echo MCU_FLASH_STAGE=speed_fallback; "
+    r"adapter speed $::_mcu_flash_base; set ::_mcu_flash_base 0; "
+    r"set ::_mcu_flash_khz 0; reset init }; "
+)
+
+
+def build_openocd_flash_program_command(elf_path, speed_khz, program_args="verify reset exit"):
+    """Build the OpenOCD Tcl wrapper that boosts flash clock and falls back."""
+    khz = max(0, int(speed_khz or 0))
+    if khz <= 0:
+        return f'program "{elf_path}" {program_args}'
+    return (
+        FLASH_BOOST_PROC
+        + FLASH_SLOW_PROC
+        + r"proc _mcu_flash_program {file} { "
+        + f"set ::_mcu_flash_khz {khz}; set ::_mcu_flash_base 0; "
+        + r'local proc reset {args} { echo MCU_FLASH_STAGE=reset_[lindex $args 0]; upcall reset {*}$args }; '
+        + r'local proc flash {args} { if {[llength $args] != 3 || [lindex $args 0] ne "write_image" '
+        + r'|| [lindex $args 1] ne "erase"} { return [upcall flash {*}$args] }; '
+        + r"set ::_mcu_flash_base [_mcu_flash_boost $::_mcu_flash_khz]; "
+        + r"if {!$::_mcu_flash_base} { echo MCU_FLASH_STAGE=program; return [upcall flash {*}$args] }; "
+        + r"echo MCU_FLASH_STAGE=program_boost; if {![catch {upcall flash {*}$args}]} { return }; "
+        + r"_mcu_flash_slow; echo MCU_FLASH_STAGE=program; upcall flash {*}$args }; "
+        + r"local proc verify_image {args} { if {!$::_mcu_flash_base} { return [upcall verify_image {*}$args] }; "
+        + r"echo MCU_FLASH_STAGE=verify_boost; if {![catch {upcall verify_image {*}$args}]} { return }; "
+        + r"_mcu_flash_slow; echo MCU_FLASH_STAGE=program; upcall flash write_image erase {*}$args; "
+        + r"echo MCU_FLASH_STAGE=verify; upcall verify_image {*}$args }; "
+        + r"echo MCU_FLASH_STAGE=init; program $file "
+        + program_args
+        + r' }; _mcu_flash_program "'
+        + str(elf_path)
+        + '"'
+    )
+
+
 def file_sha256(path, chunk_size=1024 * 1024):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -840,6 +922,13 @@ def infer_scalar_from_type_name(v_type):
 
 
 def decode_sample_value(raw_value, channel):
+    bit_size = int(channel.get("bit_size", 0) or 0)
+    if bit_size:
+        shift = int(channel.get("bit_shift", 0) or 0)
+        value = (int(raw_value) >> shift) & ((1 << bit_size) - 1)
+        if channel.get("is_signed") and value & (1 << (bit_size - 1)):
+            value -= 1 << bit_size
+        return float(value)
     width = channel["width"]
     if channel["is_float"]:
         if width == 8:
@@ -1014,13 +1103,48 @@ class ElfDatabase:
 
     def _member_offset(self, attr):
         if attr is None: return 0
-        if describe_form_class(attr.form) == "constant": return int(attr.value)
-        if describe_form_class(attr.form) in ("exprloc", "block") and self._expr_parser:
+        try:
+            form_class = describe_form_class(attr.form)
+        except Exception:
+            form_class = None
+        if form_class == "constant" or isinstance(attr.value, int):
+            try: return int(attr.value)
+            except (TypeError, ValueError): return 0
+        if form_class in ("exprloc", "block") and self._expr_parser:
             try:
                 ops = self._expr_parser.parse_expr(attr.value)
                 if len(ops) == 1 and ops[0].op_name == "DW_OP_plus_uconst": return int(ops[0].args[0])
             except Exception: pass
         return 0
+
+    def _bitfield_member(self, child, member_type, byte_offset):
+        """Attach bitfield extraction metadata to a copied member type."""
+        attrs = child.attributes
+        if "DW_AT_bit_size" not in attrs:
+            return byte_offset, member_type
+        bit_size = int(attrs["DW_AT_bit_size"].value)
+        if bit_size <= 0:
+            return byte_offset, member_type
+        storage_bits = max(1, int(member_type.get("size", 4) or 4) * 8)
+        if "DW_AT_data_bit_offset" in attrs:
+            data_bit = int(attrs["DW_AT_data_bit_offset"].value)
+            byte_offset = data_bit // 8
+            bit_shift = data_bit % 8
+        elif "DW_AT_bit_offset" in attrs:
+            raw_offset = int(attrs["DW_AT_bit_offset"].value)
+            bit_shift = max(0, storage_bits - raw_offset - bit_size)
+        else:
+            bit_shift = 0
+        underlying_size = int(member_type.get("size", 0) or 0)
+        cover_size = max(1, (bit_shift + bit_size + 7) // 8)
+        if underlying_size:
+            cover_size = min(cover_size, underlying_size)
+        field_type = dict(member_type)
+        field_type["size"] = cover_size
+        field_type["bit_size"] = bit_size
+        field_type["bit_shift"] = bit_shift
+        field_type["storage_size"] = underlying_size
+        return byte_offset, field_type
 
     def _parse_type(self, die):
         if die is None: return {"kind": "unknown", "name": "<unknown>", "size": 0}
@@ -1048,6 +1172,10 @@ class ElfDatabase:
         elif die.tag == "DW_TAG_pointer_type":
             target = referenced()
             parsed = {"kind": "pointer", "name": f"{type_label(target)} *", "size": size or 4, "target": target}
+        elif die.tag in ("DW_TAG_reference_type", "DW_TAG_rvalue_reference_type"):
+            target = referenced()
+            parsed = {"kind": "pointer", "name": f"{type_label(target)} &", "size": size or 4,
+                      "target": target, "is_reference": True}
         elif die.tag == "DW_TAG_array_type":
             parsed = referenced()
             dimensions = []
@@ -1058,16 +1186,101 @@ class ElfDatabase:
             for count in reversed(dimensions or [0]):
                 parsed = {"kind": "array", "name": f"{type_label(parsed)}[{count or '?'}]",
                           "size": int(parsed.get("size", 0)) * count, "count": count, "element": parsed}
-        elif die.tag in ("DW_TAG_structure_type", "DW_TAG_union_type"):
-            kind = "struct" if die.tag == "DW_TAG_structure_type" else "union"
-            members = []
+        elif die.tag in ("DW_TAG_structure_type", "DW_TAG_class_type", "DW_TAG_union_type"):
+            kind = "union" if die.tag == "DW_TAG_union_type" else "struct"
+            direct_members = []
+            base_members = []
+            template_params = []
             for child in die.iter_children():
-                if child.tag != "DW_TAG_member" or "DW_AT_type" not in child.attributes: continue
+                if (child.tag in ("DW_TAG_template_type_param", "DW_TAG_template_type_parameter")
+                        and "DW_AT_type" in child.attributes):
+                    template_params.append(
+                        self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
+                    )
+                    continue
+                if child.tag == "DW_TAG_inheritance" and "DW_AT_type" in child.attributes:
+                    base_type = self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
+                    base_offset = 0 if kind == "union" else self._member_offset(
+                        child.attributes.get("DW_AT_data_member_location")
+                    )
+                    for base_member in base_type.get("members", ()):
+                        inherited = dict(base_member)
+                        inherited["offset"] = base_offset + int(base_member.get("offset", 0) or 0)
+                        inherited["inherited"] = True
+                        base_members.append(inherited)
+                    continue
+                if child.tag != "DW_TAG_member" or "DW_AT_type" not in child.attributes:
+                    continue
                 n = child.attributes.get("DW_AT_name")
-                members.append({"name": self._text(n.value, "<anonymous>") if n else "<anonymous>",
-                                "offset": 0 if kind == "union" else self._member_offset(child.attributes.get("DW_AT_data_member_location")),
-                                "type": self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))})
+                member_name = self._text(n.value, "<anonymous>") if n else "<anonymous>"
+                member_type = self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
+                offset = 0 if kind == "union" else self._member_offset(
+                    child.attributes.get("DW_AT_data_member_location")
+                )
+                offset, field_type = self._bitfield_member(child, member_type, offset)
+                direct_members.append({
+                    "name": member_name,
+                    "offset": offset,
+                    "type": field_type,
+                })
+            seen_names = {m["name"] for m in direct_members if m["name"] != "<anonymous>"}
+            members = list(direct_members)
+            for inherited in base_members:
+                if inherited["name"] in seen_names:
+                    continue
+                seen_names.add(inherited["name"])
+                members.append(inherited)
             parsed = {"kind": kind, "name": name or f"<anonymous {kind}>", "size": size, "members": members}
+            if kind == "struct" and (
+                name.startswith("std::array<")
+                or name.startswith("std::__1::array<")
+                or (name.startswith("array<") and name.endswith(">"))
+            ):
+                elems = next((m for m in members if m["name"] == "_M_elems"), None)
+                elem_type = elems.get("type") if elems else None
+                if isinstance(elem_type, dict) and elem_type.get("kind") == "array":
+                    parsed = dict(elem_type)
+                    parsed["name"] = name
+                    parsed["size"] = size or int(elem_type.get("size", 0) or 0)
+                    parsed["stl_array"] = True
+            if kind == "struct" and (
+                name.startswith("vector<")
+                or name.startswith("std::vector<")
+                or name.startswith("std::__1::vector<")
+            ):
+                element_type = template_params[0] if template_params else None
+
+                def find_nested_member(entries, wanted, base=0):
+                    for entry in entries:
+                        entry_offset = base + int(entry.get("offset", 0) or 0)
+                        entry_type = entry.get("type")
+                        if entry.get("name") == wanted:
+                            return entry_offset, entry_type
+                        if (isinstance(entry_type, dict)
+                                and entry_type.get("kind") in ("struct", "union")):
+                            found = find_nested_member(
+                                entry_type.get("members", ()), wanted, entry_offset
+                            )
+                            if found is not None:
+                                return found
+                    return None
+
+                start_field = find_nested_member(members, "_M_start")
+                finish_field = find_nested_member(members, "_M_finish")
+                if (isinstance(element_type, dict) and start_field and finish_field
+                        and isinstance(start_field[1], dict)
+                        and isinstance(finish_field[1], dict)):
+                    pointer_size = int(start_field[1].get("size", 0) or 0)
+                    if pointer_size > 0:
+                        parsed = {
+                            "kind": "stl_vector",
+                            "name": name,
+                            "size": size,
+                            "element": element_type,
+                            "start_offset": start_field[0],
+                            "finish_offset": finish_field[0],
+                            "pointer_size": pointer_size,
+                        }
         elif die.tag == "DW_TAG_typedef":
             parsed = dict(referenced()); parsed["name"] = name or type_label(parsed)
         elif die.tag in ("DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type", "DW_TAG_atomic_type"):
@@ -1076,6 +1289,31 @@ class ElfDatabase:
             parsed = {"kind": "unknown", "name": name or die.tag.replace("DW_TAG_", ""), "size": size}
         if parsed is not info: info.clear(); info.update(parsed)
         return info
+
+    def _refresh_type_labels(self, info, seen=None):
+        if not isinstance(info, dict):
+            return
+        seen = set() if seen is None else seen
+        if id(info) in seen:
+            return
+        seen.add(id(info))
+        kind = info.get("kind")
+        if kind == "pointer":
+            target = info.get("target")
+            self._refresh_type_labels(target, seen)
+            if isinstance(target, dict):
+                suffix = " &" if info.get("is_reference") else " *"
+                info["name"] = f"{type_label(target)}{suffix}"
+        elif kind == "array":
+            element = info.get("element")
+            self._refresh_type_labels(element, seen)
+            if isinstance(element, dict):
+                info["name"] = f"{type_label(element)}[{info.get('count') or '?'}]"
+        elif kind in ("struct", "union"):
+            for member in info.get("members", ()):
+                self._refresh_type_labels(member.get("type"), seen)
+        elif kind == "stl_vector":
+            self._refresh_type_labels(info.get("element"), seen)
 
     def load(self, path):
         if ELFFile is None: raise RuntimeError(f"缺少 pyelftools：{ELFTOOLS_IMPORT_ERROR}\n请执行 pip install pyelftools")
@@ -1158,7 +1396,9 @@ class ElfDatabase:
                                 types[existing_alias] = types.pop(variable_name)
                             else:
                                 storage_name = unique_storage_alias(variable_name, source_file, address)
-                        variable_type = dict(self._parse_type(type_die.get_DIE_from_attribute("DW_AT_type")))
+                        parsed_type = self._parse_type(type_die.get_DIE_from_attribute("DW_AT_type"))
+                        self._refresh_type_labels(parsed_type)
+                        variable_type = dict(parsed_type)
                         variable_type.update({"is_static": is_static, "source_file": source_file, "original_name": variable_name})
                         symbols[storage_name] = int(address)
                         types[storage_name] = variable_type

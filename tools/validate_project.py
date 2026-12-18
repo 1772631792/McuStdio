@@ -1207,6 +1207,8 @@ def validate_sampling_plan_and_flash_helpers() -> None:
 
     class PointerDummy:
         POINTER_CHILD_ROLE = 99
+        CONTAINER_CHILD_ROLE = 100
+        CONTAINER_EXPANDED_ROLE = 101
 
         def type_info_for_path(self, path):
             return pointer_info if path == "ptr" else None
@@ -1233,9 +1235,15 @@ def validate_sampling_plan_and_flash_helpers() -> None:
         inline_slider_widgets = {}
         latest_values = {}
         low_speed_pending = {}
+        POINTER_CHILD_ROLE = 99
+        CONTAINER_CHILD_ROLE = 100
+        CONTAINER_EXPANDED_ROLE = 101
+        elf_db = SimpleNamespace(readable_ranges=[])
 
         def __init__(self):
             self.pointer_values = {"ptr": 0x20000000}
+            self.container_states = {}
+            self._container_signatures = {}
             self._last_good_table_values = {}
             self.retry_scheduled = 0
 
@@ -1254,6 +1262,11 @@ def validate_sampling_plan_and_flash_helpers() -> None:
 
         def _schedule_table_retry(self):
             self.retry_scheduled += 1
+
+        def _sync_container_children(self, item, path, info, state):
+            return _WindowSamplingMixin._sync_container_children(
+                self, item, path, info, state
+            )
 
     sampling_dummy = SamplingDummy()
     pointer_meta = dict(pointer_child.data(0, 99))
@@ -1294,6 +1307,144 @@ def validate_sampling_plan_and_flash_helpers() -> None:
     check(
         stale_discarded and pointer_child.text(2) == "2.5000",
         "pointer target revalidates descriptor and retries after pointer changes",
+    )
+
+    cpp_database = core.ElfDatabase()
+    flags_type = {
+        "kind": "scalar", "name": "uint32_t", "size": 1, "encoding": 7,
+        "bit_size": 3, "bit_shift": 0, "storage_size": 4,
+    }
+    mode_type = dict(flags_type)
+    mode_type.update(bit_size=5, bit_shift=3)
+    cpp_database.symbols = {"derived": 0x20000000, "fixed": 0x20000020}
+    cpp_database.types = {
+        "derived": {
+            "kind": "struct", "name": "Derived", "size": 12,
+            "members": [
+                {"name": "flags", "offset": 8, "type": flags_type},
+                {"name": "mode", "offset": 8, "type": mode_type},
+                {"name": "base_a", "offset": 0, "type": {
+                    "kind": "scalar", "name": "int", "size": 4, "encoding": 5,
+                }},
+            ],
+        },
+        "fixed": {
+            "kind": "array", "name": "array<int, 2>", "size": 8, "count": 2,
+            "element": {
+                "kind": "scalar", "name": "int", "size": 4, "encoding": 5,
+            },
+        },
+    }
+    flattened_paths = [record["path"] for record in cpp_database.flatten("derived")]
+    flags_info = cpp_database.resolve("derived.flags")[1]
+    mode_info = cpp_database.resolve("derived.mode")[1]
+    from mcu_studio.ui_parts.window.elf import _WindowElfMixin
+
+    check(
+        "derived.base_a" in flattened_paths
+        and "derived.flags" in flattened_paths
+        and flags_info.get("bit_size") == 3
+        and _WindowElfMixin.decode_value(bytes([0x2D]), flags_info) == 5
+        and _WindowElfMixin.decode_value(bytes([0x2D]), mode_info) == 5
+        and core.decode_sample_value(
+            0x2D,
+            {"width": 1, "is_float": False, "is_signed": False,
+             "bit_size": 3, "bit_shift": 0},
+        ) == 5.0
+        and [record["path"] for record in cpp_database.flatten("fixed")]
+        == ["fixed", "fixed[0]", "fixed[1]"],
+        "C++ inherited members, bitfields and std::array flatten and decode correctly",
+    )
+
+    node_struct = {"kind": "struct", "name": "Node", "size": 8, "members": []}
+    node_pointer = {"kind": "pointer", "name": "Node *", "size": 4, "target": node_struct}
+    node_struct["members"] = [
+        {"name": "next", "offset": 0, "type": node_pointer},
+        {"name": "value", "offset": 4, "type": {
+            "kind": "scalar", "name": "int", "size": 4, "encoding": 5,
+        }},
+    ]
+
+    class ChainDummy:
+        POINTER_CHILD_ROLE = 99
+        CONTAINER_CHILD_ROLE = 100
+
+        def type_info_for_path(self, path):
+            return node_pointer if path == "head" else None
+
+    chain_tree = QTreeWidget()
+    chain_tree.setColumnCount(3)
+    head_item = QTreeWidgetItem(["head", "Node *", "0x20000000"])
+    chain_tree.addTopLevelItem(head_item)
+    chain_dummy = ChainDummy()
+    _WindowVariablesMixin.toggle_pointer_expansion(
+        chain_dummy, chain_tree, head_item, "head"
+    )
+    next_item = head_item.child(0)
+    _WindowVariablesMixin.toggle_pointer_expansion(
+        chain_dummy, chain_tree, next_item,
+        next_item.data(0, 99).get("display_path", ""),
+    )
+    check(
+        next_item.childCount() == 2
+        and next_item.child(0).data(0, 99)["parent"]
+        == next_item.data(0, 99)["display_path"],
+        "multi-level pointer chains expand recursively with per-hop descriptors",
+    )
+
+    vector_info = {
+        "kind": "stl_vector", "name": "vector<int>", "size": 12,
+        "element": {"kind": "scalar", "name": "int", "size": 4, "encoding": 5},
+        "start_offset": 0, "finish_offset": 4, "pointer_size": 4,
+    }
+    container_tree = QTreeWidget()
+    container_tree.setColumnCount(3)
+    vector_item = QTreeWidgetItem(["vec", "vector<int>", "{结构体/数组}"])
+    vector_item.setData(0, 101, True)
+    container_tree.addTopLevelItem(vector_item)
+    container_dummy = SamplingDummy()
+    container_meta = {
+        "container_descriptor": True, "container_path": "vec",
+        "min_offset": 0, "start_offset": 0, "finish_offset": 4, "pointer_size": 4,
+    }
+    descriptor_bytes = (
+        (0x20001000).to_bytes(4, "little") + (0x20001010).to_bytes(4, "little")
+    )
+    _WindowSamplingMixin._apply_container_descriptor(
+        container_dummy, vector_item, "vec", vector_info,
+        descriptor_bytes, container_meta,
+    )
+    vector_state = container_dummy.container_states.get("vec", {})
+    check(
+        vector_state.get("start") == 0x20001000
+        and vector_state.get("count") == 4
+        and vector_item.childCount() == 4
+        and vector_item.child(3).data(0, 100)["display_path"] == "vec[3]"
+        and vector_item.child(0).data(0, 100)["offset"] == 0,
+        "std::vector descriptor expands runtime element rows with bounds",
+    )
+
+    check(
+        core.flash_boost_speed_khz(
+            SimpleNamespace(adapter_speed_khz=0, interface="interface/cmsis-dap.cfg")
+        ) == 10000
+        and core.flash_boost_speed_khz(
+            SimpleNamespace(adapter_speed_khz=0, interface="interface/stlink.cfg")
+        ) == 24000
+        and core.flash_boost_speed_khz(
+            SimpleNamespace(adapter_speed_khz=6000, interface="interface/cmsis-dap.cfg")
+        ) == 6000
+        and core.jlink_flash_boost_khz(SimpleNamespace(adapter_speed_khz=0)) == 15000,
+        "flash boost speed follows probe family and configured adapter speed",
+    )
+    signature_worker = workers.ElfFlashWorker(
+        "JLink.exe", ".", "firmware.elf", "Cortex-M0", "Cortex-M0",
+        False, 4000, 15000,
+    )
+    check(
+        signature_worker.connect_speed_khz == 4000
+        and signature_worker.flash_boost_khz == 15000,
+        "J-Link flash worker accepts backend speed and boost arguments",
     )
 
     with tempfile.TemporaryDirectory() as directory:
@@ -1353,7 +1504,7 @@ def validate_sampling_plan_and_flash_helpers() -> None:
         ), patch.object(workers.subprocess, "run", side_effect=fake_openocd_run):
             openocd_worker.run()
         check(
-            captured["command"][-1].endswith('" preverify verify reset exit')
+            "program $file preverify verify reset exit" in captured["command"][-1]
             and emitted and emitted[0][0] and "跳过擦除" in emitted[0][1],
             "OpenOCD flash skips erase when the target already matches the ELF",
         )
@@ -1379,6 +1530,60 @@ def validate_sampling_plan_and_flash_helpers() -> None:
             and jlink_events and jlink_events[0][0]
             and "跳过擦除" in jlink_events[0][1],
             "J-Link flash verifies first and skips erase when firmware is identical",
+        )
+
+        boost_worker = workers.ElfFlashWorker(
+            str(commander), directory, str(firmware), "Cortex-M0", "Cortex-M0",
+            connect_speed_khz=4000, flash_boost_khz=15000,
+        )
+        boost_events = []
+        boost_speeds = []
+        boost_worker.finished_signal.connect(
+            lambda success, message, link: boost_events.append((success, message))
+        )
+
+        def fake_boost_run(command, **kwargs):
+            boost_speeds.append(command[command.index("-speed") + 1])
+            if len(boost_speeds) == 1:
+                return subprocess.CompletedProcess(command, 1, "Error: Cannot connect")
+            return subprocess.CompletedProcess(command, 0, "O.K.")
+
+        with patch.object(
+            workers.subprocess, "run", side_effect=fake_boost_run
+        ), patch.object(
+            workers.ElfFlashWorker, "_reconnect_without_reset", return_value=None
+        ):
+            boost_worker.run()
+        check(
+            boost_speeds == ["15000", "4000"]
+            and boost_events and boost_events[0][0]
+            and "降速" in boost_events[0][1]
+            and "4000" in boost_events[0][1],
+            "J-Link flash retries at normal speed when the boost speed fails",
+        )
+
+        fallback_events = []
+        fallback_worker = workers.OpenOcdFlashWorker(config_skip, str(firmware))
+        fallback_worker.finished_signal.connect(
+            lambda success, message, ready: fallback_events.append((success, message, ready))
+        )
+
+        def fake_fallback_run(command, **kwargs):
+            return subprocess.CompletedProcess(
+                command, 0,
+                "** Programming Finished **\n** Verified OK **\n"
+                "MCU_FLASH_SPEED=24000\nMCU_FLASH_STAGE=speed_fallback",
+            )
+
+        with patch.object(workers, "stop_managed_openocd"), patch.object(
+            workers, "launch_openocd"
+        ), patch.object(workers.subprocess, "run", side_effect=fake_fallback_run):
+            fallback_worker.run()
+        check(
+            fallback_events and fallback_events[0][0]
+            and "24000 kHz 未通过" in fallback_events[0][1]
+            and "降速重烧" in fallback_events[0][1],
+            "OpenOCD flash reports automatic speed fallback",
         )
 
     class DummyWindow:
@@ -1523,7 +1728,8 @@ def validate_openocd_flash_worker() -> None:
         def fake_run(command, **kwargs):
             captured["command"] = command
             return subprocess.CompletedProcess(
-                command, 0, "** Programming Finished **\n** Verified OK **"
+                command, 0,
+                "** Programming Finished **\n** Verified OK **\nMCU_FLASH_SPEED=10000",
             )
 
         with patch.object(workers, "stop_managed_openocd") as stop, patch.object(
@@ -1532,16 +1738,18 @@ def validate_openocd_flash_worker() -> None:
             worker.run()
 
     flash_command = captured["command"][-1]
+    normalized_firmware = str(firmware).replace("\\", "/")
     check(
         stop.call_count == 1 and launch.call_count == 1,
         "OpenOCD flash worker stops and restores the managed debug backend",
     )
     check(
         emitted and emitted[0][0] and emitted[0][2]
-        and flash_command.startswith('program "')
-        and flash_command.endswith('" verify reset exit')
-        and "\\" not in flash_command,
-        "OpenOCD flash worker programs, verifies and resets the selected AXF",
+        and "_mcu_flash_boost" in flash_command
+        and "program $file verify reset exit" in flash_command
+        and flash_command.rstrip().endswith(f'"{normalized_firmware}"')
+        and "烧录时钟：10000 kHz" in emitted[0][1],
+        "OpenOCD flash worker boosts clock, programs, verifies and resets the selected AXF",
     )
 
 

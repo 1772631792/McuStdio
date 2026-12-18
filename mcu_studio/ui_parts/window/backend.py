@@ -14,6 +14,7 @@ from ..common import (
     elf_firmware_fingerprint,
     format_probe_chip,
     jlink_connect_speed_khz,
+    jlink_flash_boost_khz,
     json,
     os,
     parse_target_voltage,
@@ -270,6 +271,7 @@ class _WindowBackendMixin:
         skip_if_same = self._firmware_matches_last_flash()
         self._pending_flash_fingerprint = self._current_elf_fingerprint()
         speed_khz = jlink_connect_speed_khz(self.config)
+        boost_khz = jlink_flash_boost_khz(self.config)
         self.flash_sequence_active = True
         self.backend_suspended = True
         self.variable_write_worker.cancel_pending()
@@ -279,7 +281,7 @@ class _WindowBackendMixin:
         self.variable_write_worker.update_jlink(None)
         self.pending_flash_args = (
             commander, jlink_dir, elf_path, device, self.config.jlink_connect_device,
-            skip_if_same, speed_khz,
+            skip_if_same, speed_khz, boost_khz,
         )
         if old_link:
             self._close_native_link_async(old_link, next_action="flash")

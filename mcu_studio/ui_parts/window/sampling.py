@@ -12,9 +12,12 @@ from ..common import (
     infer_scalar_from_type_name,
     math,
     re,
+    register_runtime_type,
+    runtime_type_by_key,
     scalar_size,
     struct,
     time,
+    type_label,
 )
 from ..sliders import (
     rotating_batch,
@@ -209,6 +212,168 @@ class _WindowSamplingMixin:
 
         QTimer.singleShot(max(0, int(delay_ms)), retry)
 
+    def _apply_container_descriptor(self, item, path, info, data, meta):
+        try:
+            pointer_size = max(1, int(meta.get("pointer_size", 4) or 4))
+            minimum_offset = int(meta.get("min_offset", 0) or 0)
+
+            def read_pointer(offset):
+                relative = int(offset) - minimum_offset
+                return int.from_bytes(
+                    data[relative:relative + pointer_size], "little"
+                )
+
+            start = read_pointer(meta.get("start_offset", 0))
+            finish = read_pointer(meta.get("finish_offset", pointer_size))
+            element = info.get("element") if isinstance(info, dict) else None
+            element_size = max(1, int((element or {}).get("size", 0) or 0))
+            error = ""
+            note = ""
+            count = 0
+            if finish < start:
+                error = "容器描述符无效（finish < start）"
+            elif (finish - start) % element_size:
+                error = "容器元素大小与描述符不匹配"
+            else:
+                count = (finish - start) // element_size
+                if count > 4096:
+                    count = 4096
+                    note = "容器元素过多，仅显示前 4096 项"
+            if not error and count > 0:
+                ranges = getattr(self.elf_db, "readable_ranges", None) or ()
+                if ranges and not any(
+                    int(lower) <= start
+                    and start + count * element_size <= int(upper)
+                    for lower, upper in ranges
+                ):
+                    error = "容器目标地址不在 ELF 可读段内"
+                    count = 0
+            states = getattr(self, "container_states", None)
+            if not isinstance(states, dict):
+                states = {}
+                self.container_states = states
+            state = {
+                "start": start,
+                "count": count,
+                "element_size": element_size,
+                "error": error,
+                "note": note,
+            }
+            states[path] = state
+            self._sync_container_children(item, path, info, state)
+        except (RuntimeError, ValueError, TypeError, KeyError):
+            pass
+
+    def _sync_container_children(self, item, path, info, state):
+        try:
+            element = info.get("element") if isinstance(info, dict) else None
+            element_size = max(1, int(state.get("element_size", 0) or 1))
+            error = str(state.get("error", "") or "")
+            note = str(state.get("note", "") or "")
+            count = int(state.get("count", 0) or 0)
+            leaves = []
+
+            def walk(node, offset, label, depth):
+                if not isinstance(node, dict) or len(leaves) >= 64 or depth > 12:
+                    return
+                kind = node.get("kind")
+                if kind in ("scalar", "enum", "pointer"):
+                    size = scalar_size(node)
+                    if size:
+                        leaves.append((offset, size, node, label))
+                    return
+                if kind in ("struct", "union"):
+                    for member in node.get("members", ()):
+                        walk(
+                            member.get("type"),
+                            offset + int(member.get("offset", 0) or 0),
+                            f"{label}.{member.get('name', '?')}",
+                            depth + 1,
+                        )
+                    return
+                if kind == "array":
+                    nested = node.get("element")
+                    nested_count = int(node.get("count", 0) or 0)
+                    nested_size = (
+                        scalar_size(nested) if isinstance(nested, dict) else 0
+                    )
+                    if not nested_size or nested_count <= 0:
+                        return
+                    for index in range(min(nested_count, 64)):
+                        walk(
+                            nested,
+                            offset + index * nested_size,
+                            f"{label}[{index}]",
+                            depth + 1,
+                        )
+
+            walk(element or {}, 0, "", 0)
+            per_element = max(1, len(leaves) if leaves else 1)
+            max_elements = max(1, 128 // per_element)
+            shown = 0 if error else min(count, max_elements)
+            fatal = bool(error)
+            signature = (fatal, error, note, count, shown)
+            signatures = getattr(self, "_container_signatures", None)
+            if not isinstance(signatures, dict):
+                signatures = {}
+                self._container_signatures = signatures
+            signature_key = (path, id(item))
+            if signatures.get(signature_key) == signature:
+                return
+            signatures[signature_key] = signature
+            while item.childCount():
+                child = item.takeChild(0)
+                del child
+            if fatal:
+                placeholder = QTreeWidgetItem(["(不可用)", "", error])
+                item.addChild(placeholder)
+                item.setExpanded(True)
+                item.setToolTip(2, error)
+                return
+            if count <= 0:
+                placeholder = QTreeWidgetItem(["(空)", "", "—"])
+                item.addChild(placeholder)
+                item.setExpanded(True)
+                item.setToolTip(2, "容器当前为空")
+                return
+            if not leaves:
+                placeholder = QTreeWidgetItem(["(无可显示的标量成员)", "", "—"])
+                item.addChild(placeholder)
+                item.setExpanded(True)
+                item.setToolTip(2, "容器元素类型不可展开")
+                return
+            for index in range(shown):
+                for offset, size, node, label in leaves:
+                    display_label = f"[{index}]{label}"
+                    display_path = f"{path}[{index}]{label}"
+                    child = QTreeWidgetItem(
+                        [display_label, type_label(node), "读取中..."]
+                    )
+                    child.setData(0, Qt.ItemDataRole.UserRole, display_path)
+                    child.setData(0, self.CONTAINER_CHILD_ROLE, {
+                        "container_path": path,
+                        "index": index,
+                        "offset": offset,
+                        "size": size,
+                        "info_id": register_runtime_type(self, node),
+                        "type": type_label(node),
+                        "display_path": display_path,
+                        "element_size": element_size,
+                    })
+                    child.setToolTip(
+                        2, "只读容器展开：容器描述符变化会自动复验并重试"
+                    )
+                    item.addChild(child)
+            item.setExpanded(True)
+            tooltip = f"std::vector 共 {count} 项"
+            if count > shown:
+                tooltip += f"（仅显示前 {shown} 项）"
+            if note:
+                tooltip += f"\n{note}"
+            item.setToolTip(2, tooltip)
+        except RuntimeError:
+            pass
+
     def stop_sampling_thread(self, wait_ms=250):
         low_speed_stopped = self._stop_low_speed_worker(wait_ms)
         worker = getattr(self, 'worker', None)
@@ -318,6 +483,45 @@ class _WindowSamplingMixin:
 
             path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
             v_type = item.text(1)
+            if item.data(0, self.CONTAINER_EXPANDED_ROLE):
+                tab_vars = db_vars_by_tab.get(t_idx, {})
+                if path in tab_vars and connected:
+                    offset_value, base_var, _stored_type = tab_vars[path]
+                    container_address = self.resolve_saved_variable_address(
+                        path, offset_value, base_var
+                    )
+                    container_info = self.type_info_for_path(path)
+                    if (container_address is not None
+                            and isinstance(container_info, dict)
+                            and container_info.get("kind") == "stl_vector"):
+                        start_offset = int(container_info.get("start_offset", 0) or 0)
+                        finish_offset = int(container_info.get("finish_offset", 0) or 0)
+                        pointer_size = max(
+                            1, int(container_info.get("pointer_size", 4) or 4)
+                        )
+                        minimum_offset = min(start_offset, finish_offset)
+                        span = max(start_offset, finish_offset) + pointer_size - minimum_offset
+                        read_address = container_address + minimum_offset
+                        read_key = (read_address, span)
+                        meta = {
+                            "container_descriptor": True,
+                            "container_path": path,
+                            "min_offset": minimum_offset,
+                            "start_offset": start_offset,
+                            "finish_offset": finish_offset,
+                            "pointer_size": pointer_size,
+                        }
+                        candidates.append(
+                            (
+                                (t_idx, path),
+                                (
+                                    item, read_key, container_info, v_type,
+                                    cell_widget, meta,
+                                ),
+                                (read_key, read_address, span),
+                            )
+                        )
+                return
             if "{结构体/数组}" in item.text(2):
                 return
 
@@ -359,6 +563,13 @@ class _WindowSamplingMixin:
                 read_key = (target_address, size_value)
                 meta = dict(pointer_meta)
                 meta["predicted_pointer"] = int(pointer_value)
+                pointer_child_info = pointer_meta.get("info")
+                if not isinstance(pointer_child_info, dict):
+                    pointer_child_info = runtime_type_by_key(
+                        self, pointer_meta.get("info_id")
+                    )
+                if not isinstance(pointer_child_info, dict):
+                    return
                 display_path = pointer_meta.get("display_path") or path
                 candidates.append(
                     (
@@ -366,10 +577,76 @@ class _WindowSamplingMixin:
                         (
                             item,
                             read_key,
-                            pointer_meta.get("info"),
+                            pointer_child_info,
                             pointer_meta.get("type", ""),
                             cell_widget,
                             meta,
+                        ),
+                        (read_key, target_address, size_value),
+                    )
+                )
+                return
+
+            container_meta = item.data(0, self.CONTAINER_CHILD_ROLE)
+            if isinstance(container_meta, dict):
+                if not connected:
+                    return
+                parent_item = item.parent()
+                if parent_item is not None:
+                    collect_item(parent_item, t_idx, tree)
+                container_path = container_meta.get("container_path")
+                state = getattr(self, "container_states", {}).get(container_path)
+                if not isinstance(state, dict) or state.get("start") is None:
+                    if item.text(2) != "...":
+                        item.setText(2, "...")
+                    return
+                if state.get("error"):
+                    if item.text(2) != "不可用":
+                        item.setText(2, "不可用")
+                    item.setToolTip(2, str(state.get("error")))
+                    return
+                index_value = int(container_meta.get("index", 0) or 0)
+                count_value = int(state.get("count", 0) or 0)
+                if index_value < 0 or index_value >= count_value:
+                    return
+                size_value = int(container_meta.get("size", 0) or 0)
+                if size_value <= 0:
+                    return
+                element_size = max(1, int(state.get("element_size", 0) or 1))
+                offset_value = int(container_meta.get("offset", 0) or 0)
+                target_address = (
+                    int(state["start"]) + index_value * element_size + offset_value
+                )
+                ranges = getattr(self.elf_db, "readable_ranges", None) or ()
+                if ranges and not any(
+                    int(lower) <= target_address
+                    and target_address + size_value <= int(upper)
+                    for lower, upper in ranges
+                ):
+                    if item.text(2) != "地址越界":
+                        item.setText(2, "地址越界")
+                    item.setToolTip(
+                        2, f"容器元素地址 0x{target_address:08X} 不在 ELF 可读段内"
+                    )
+                    return
+                read_key = (target_address, size_value)
+                meta = dict(container_meta)
+                meta["predicted_start"] = int(state["start"])
+                meta["predicted_count"] = count_value
+                container_child_info = container_meta.get("info")
+                if not isinstance(container_child_info, dict):
+                    container_child_info = runtime_type_by_key(
+                        self, container_meta.get("info_id")
+                    )
+                if not isinstance(container_child_info, dict):
+                    return
+                display_path = container_meta.get("display_path") or path
+                candidates.append(
+                    (
+                        (t_idx, display_path),
+                        (
+                            item, read_key, container_child_info,
+                            container_meta.get("type", ""), cell_widget, meta,
                         ),
                         (read_key, target_address, size_value),
                     )
@@ -552,7 +829,31 @@ class _WindowSamplingMixin:
                 cell_widget = tree.itemWidget(item, 2)
                 data = results.get(read_key)
                 cache_key = (tab_index, path)
-                if pointer_meta is not None:
+                if isinstance(pointer_meta, dict) and pointer_meta.get("container_descriptor"):
+                    if data is not None:
+                        self._apply_container_descriptor(
+                            item, path, type_info, data, pointer_meta
+                        )
+                    continue
+                if isinstance(pointer_meta, dict) and pointer_meta.get("container_path"):
+                    state = getattr(self, "container_states", {}).get(
+                        pointer_meta.get("container_path")
+                    )
+                    if (not isinstance(state, dict)
+                            or state.get("start") is None
+                            or state.get("error")):
+                        continue
+                    predicted_start = pointer_meta.get("predicted_start")
+                    predicted_count = pointer_meta.get("predicted_count")
+                    if (
+                        (predicted_start is not None
+                         and int(state["start"]) != int(predicted_start))
+                        or (predicted_count is not None
+                            and int(state.get("count", 0)) != int(predicted_count))
+                    ):
+                        self._schedule_table_retry()
+                        continue
+                if isinstance(pointer_meta, dict) and pointer_meta.get("parent") is not None:
                     parent_path = pointer_meta.get("parent")
                     predicted = pointer_meta.get("predicted_pointer")
                     current_pointer = pointer_values.get(parent_path)

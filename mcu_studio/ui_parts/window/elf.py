@@ -117,6 +117,9 @@ class _WindowElfMixin:
             self.elf_db = refreshed
             self.symbol_cache = dict(refreshed.symbols)
             self.pointer_values = {}
+            self.container_states = {}
+            self._container_signatures = {}
+            self._runtime_types = {}
             self._last_good_table_values = {}
 
             for tree in self.debug_trees.values():
@@ -211,6 +214,13 @@ class _WindowElfMixin:
     @staticmethod
     def decode_value(data, info):
         size, encoding, kind = len(data), int(info.get("encoding", 0) or 0), info.get("kind")
+        bit_size = int(info.get("bit_size", 0) or 0)
+        if bit_size:
+            raw = int.from_bytes(data, "little")
+            value = (raw >> int(info.get("bit_shift", 0) or 0)) & ((1 << bit_size) - 1)
+            if encoding in (0x05, 0x06) and value & (1 << (bit_size - 1)):
+                value -= 1 << bit_size
+            return value
         if kind == "pointer": return f"0x{int.from_bytes(data, 'little'):0{size * 2}X}"
         if encoding == 0x04 and size in (4, 8): return struct.unpack("<f" if size == 4 else "<d", data)[0]
         number = int.from_bytes(data, "little", signed=encoding in (0x05, 0x06))

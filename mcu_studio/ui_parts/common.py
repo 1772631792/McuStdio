@@ -53,6 +53,7 @@ from ..core import (
     file_sha256,
     format_probe_chip,
     jlink_connect_speed_khz,
+    jlink_flash_boost_khz,
     parse_target_voltage,
     infer_scalar_from_type_name,
     jlink_dll_path,
@@ -78,3 +79,24 @@ try:
     import pylink
 except ImportError:
     pylink = None
+
+
+def register_runtime_type(owner, info):
+    """Keep recursive C++ type graphs out of Qt item data (QVariant)."""
+    store = getattr(owner, "_runtime_types", None)
+    if not isinstance(store, dict):
+        store = {}
+        try:
+            owner._runtime_types = store
+        except Exception:
+            return None
+    key = id(info)
+    store[key] = info
+    return key
+
+
+def runtime_type_by_key(owner, key):
+    store = getattr(owner, "_runtime_types", None)
+    if not isinstance(store, dict) or key is None:
+        return None
+    return store.get(key)

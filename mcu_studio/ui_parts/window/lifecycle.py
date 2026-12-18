@@ -142,6 +142,9 @@ class _WindowLifecycleMixin:
         )
         self.latest_values = {}
         self.pointer_values = {}
+        self.container_states = {}
+        self._container_signatures = {}
+        self._runtime_types = {}
         self._table_retry_scheduled = False
         self.low_speed_round_robin_offset = 0
         try:

@@ -18,12 +18,14 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from .core import (
     ElfDatabase,
     build_openocd_bulk_read_command,
+    build_openocd_flash_program_command,
     build_openocd_write_command,
     connect_openocd_tcl,
     decode_openocd_bulk_read_response,
     decode_openocd_memory_response,
     decode_sample_value,
     elf_flash_segments,
+    flash_boost_speed_khz,
     infer_scalar_from_type_name,
     jlink_connect_speed_khz,
     jlink_dll_path,
@@ -486,7 +488,8 @@ class ElfFlashWorker(QThread):
     finished_signal = pyqtSignal(bool, str, object)
 
     def __init__(self, commander, jlink_dir, elf_path, flash_device, connect_device,
-                 parent=None, skip_if_same=False, connect_speed_khz=4000):
+                 skip_if_same=False, connect_speed_khz=4000,
+                 flash_boost_khz=0, parent=None):
         super().__init__(parent)
         self.commander = commander
         self.jlink_dir = jlink_dir
@@ -498,6 +501,10 @@ class ElfFlashWorker(QThread):
             self.connect_speed_khz = max(1, int(connect_speed_khz or 4000))
         except (TypeError, ValueError):
             self.connect_speed_khz = 4000
+        try:
+            self.flash_boost_khz = max(0, int(flash_boost_khz or 0))
+        except (TypeError, ValueError):
+            self.flash_boost_khz = 0
 
     def _reconnect_without_reset(self):
         if pylink is None: return None
@@ -576,41 +583,83 @@ class ElfFlashWorker(QThread):
                 creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                 process_env = os.environ.copy()
                 process_env["PATH"] = self.jlink_dir + os.pathsep + process_env.get("PATH", "")
-                command = [run_commander, "-device", command_device]
-                command.extend([
-                    "-if", "SWD",
-                    "-speed", str(self.connect_speed_khz),
-                    "-autoconnect", "1",
-                    "-ExitOnError", "1",
-                    "-CommanderScript", script_path,
-                ])
-                result = subprocess.run(
-                    command,
-                    cwd=self.jlink_dir,
-                    env=process_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    errors="replace",
-                    timeout=180,
-                    creationflags=creationflags,
+                normal_speed = self.connect_speed_khz
+                boost_speed = (
+                    self.flash_boost_khz
+                    if self.flash_boost_khz > normal_speed
+                    else 0
                 )
-                output = result.stdout or ""
-                failed = result.returncode != 0 or any(
-                    token in output.lower() for token in (
-                        "error:",
-                        "failed to",
-                        "cannot connect",
-                        "no valid device",
-                        "unknown to this software version",
-                        "could not find",
+                attempts = []
+                if boost_speed:
+                    attempts.append((boost_speed, True))
+                attempts.append((normal_speed, False))
+                boost_failed = False
+                used_speed = normal_speed
+                for index, (attempt_speed, is_boost) in enumerate(attempts):
+                    command = [run_commander, "-device", command_device]
+                    command.extend([
+                        "-if", "SWD",
+                        "-speed", str(attempt_speed),
+                        "-autoconnect", "1",
+                        "-ExitOnError", "1",
+                        "-CommanderScript", script_path,
+                    ])
+                    try:
+                        result = subprocess.run(
+                            command,
+                            cwd=self.jlink_dir,
+                            env=process_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            errors="replace",
+                            timeout=180,
+                            creationflags=creationflags,
+                        )
+                    except subprocess.TimeoutExpired:
+                        if is_boost and index + 1 < len(attempts):
+                            boost_failed = True
+                            continue
+                        raise
+                    output = result.stdout or ""
+                    failed = result.returncode != 0 or any(
+                        token in output.lower() for token in (
+                            "error:",
+                            "failed to",
+                            "cannot connect",
+                            "no valid device",
+                            "unknown to this software version",
+                            "could not find",
+                        )
                     )
-                )
-                if failed:
-                    message = output[-4000:] or f"JLink.exe 退出码：{result.returncode}"
-                else:
+                    if failed:
+                        if is_boost and index + 1 < len(attempts):
+                            boost_failed = True
+                            continue
+                        message = output[-4000:] or f"JLink.exe 退出码：{result.returncode}"
+                        continue
                     success = True
+                    used_speed = attempt_speed
                     message = f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
+                    reduced = re.search(
+                        r"Reduced speed from (\d+)\s*kHz to (\d+)\s*kHz",
+                        output,
+                        re.IGNORECASE,
+                    )
+                    if reduced:
+                        message += (
+                            f"\n\nJ-Link 已自动降速到 {int(reduced.group(2))} kHz。"
+                        )
+                    elif is_boost:
+                        message += f"\n\n烧录时钟：{attempt_speed} kHz。"
+                    elif boost_failed:
+                        message += (
+                            f"\n\n烧录提速 {boost_speed} kHz 未通过，"
+                            f"已自动降速到 {used_speed} kHz 重烧。"
+                        )
+                    break
+                if not success and not message:
+                    message = "J-Link 烧录失败"
         except subprocess.TimeoutExpired:
             message = "J-Link 烧录超过 180 秒，已停止等待。"
         except Exception as exc:
@@ -659,7 +708,15 @@ class OpenOcdFlashWorker(QThread):
             openocd_elf = os.path.abspath(self.elf_path).replace("\\", "/")
             command = [details["executable"], *self.config.get_openocd_args()]
             program_options = ("preverify " if self.skip_if_same else "") + "verify reset exit"
-            command.extend(("-c", f'program "{openocd_elf}" {program_options}'))
+            boost_khz = flash_boost_speed_khz(self.config)
+            command.extend(
+                (
+                    "-c",
+                    build_openocd_flash_program_command(
+                        openocd_elf, boost_khz, program_options
+                    ),
+                )
+            )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             result = subprocess.run(
                 command,
@@ -698,6 +755,15 @@ class OpenOcdFlashWorker(QThread):
                     )
                 else:
                     message = f"ELF / AXF 已通过 OpenOCD 烧录、校验并复位运行：\n{self.elf_path}"
+                clock_match = re.search(r"MCU_FLASH_SPEED=(\d+)", output)
+                if clock_match:
+                    clock_khz = int(clock_match.group(1))
+                    if "MCU_FLASH_STAGE=speed_fallback" in output:
+                        message += (
+                            f"\n\n烧录提速 {clock_khz} kHz 未通过，已自动降速重烧。"
+                        )
+                    else:
+                        message += f"\n\n烧录时钟：{clock_khz} kHz。"
         except subprocess.TimeoutExpired:
             message = "OpenOCD 烧录超过 180 秒，已停止等待。"
         except Exception as exc:
@@ -1970,6 +2036,8 @@ class HighSpeedSamplingWorker(QThread):
                 "is_float": encoding == 0x04 if info else inferred_float,
                 "is_signed": encoding in (0x05, 0x06) if info else inferred_signed,
                 "byte_read": (width == 2 and addr_int % 2 != 0) or (width >= 4 and addr_int % 4 != 0),
+                "bit_size": int(info.get("bit_size", 0) or 0) if info else 0,
+                "bit_shift": int(info.get("bit_shift", 0) or 0) if info else 0,
             })
         self._readable_ranges = list(
             getattr(self.elf_db, "readable_ranges", None) or ()

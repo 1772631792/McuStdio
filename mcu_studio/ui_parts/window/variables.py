@@ -17,6 +17,8 @@ from ..common import (
     SampleBuffer,
     json,
     np,
+    register_runtime_type,
+    runtime_type_by_key,
     scalar_size,
     struct,
     type_label,
@@ -76,8 +78,32 @@ class _WindowVariablesMixin:
         menu.setStyleSheet(self.popup_menu_style)
         is_container = "{结构体/数组}" in item.text(2)
         pointer_meta = item.data(0, self.POINTER_CHILD_ROLE)
-        pointer_info = None if isinstance(pointer_meta, dict) else self.type_info_for_path(path)
-        is_pointer = bool(pointer_info and pointer_info.get("kind") == "pointer")
+        container_child_meta = item.data(0, self.CONTAINER_CHILD_ROLE)
+        if isinstance(pointer_meta, dict):
+            pointer_info = pointer_meta.get("info")
+            if not isinstance(pointer_info, dict):
+                pointer_info = runtime_type_by_key(self, pointer_meta.get("info_id"))
+        elif isinstance(container_child_meta, dict):
+            pointer_info = container_child_meta.get("info")
+            if not isinstance(pointer_info, dict):
+                pointer_info = runtime_type_by_key(
+                    self, container_child_meta.get("info_id")
+                )
+        else:
+            pointer_info = self.type_info_for_path(path)
+        is_pointer = bool(
+            isinstance(pointer_info, dict) and pointer_info.get("kind") == "pointer"
+        )
+        container_info = (
+            self.type_info_for_path(path)
+            if not isinstance(pointer_meta, dict)
+            and not isinstance(container_child_meta, dict)
+            else None
+        )
+        is_stl_container = bool(
+            isinstance(container_info, dict)
+            and container_info.get("kind") == "stl_vector"
+        )
         slider_key = self._inline_slider_key(tree, path)
         has_inline_slider = bool(slider_key and slider_key in self.inline_slider_states)
         inline_slider = self.inline_slider_widgets.get(slider_key)
@@ -87,6 +113,7 @@ class _WindowVariablesMixin:
         slider_action = None
         slider_restore_action = None
         pointer_action = None
+        container_action = None
         if not is_container:
             channel_menu = menu.addMenu("添加到波形通道")
             for channel_idx, title in enumerate(("CH1", "CH2", "CH3")):
@@ -143,6 +170,12 @@ class _WindowVariablesMixin:
                 )
             menu.addSeparator()
 
+        if is_stl_container:
+            container_action = menu.addAction(
+                "收起容器内容（只读）"
+                if item.data(0, self.CONTAINER_EXPANDED_ROLE)
+                else "展开容器内容（只读）"
+            )
         history_action = menu.addAction("清空历史采样数据…")
         m_del = menu.addAction("删除整组变量及其子成员")
         act = menu.exec(tree.viewport().mapToGlobal(pos))
@@ -157,6 +190,8 @@ class _WindowVariablesMixin:
                 self.set_plot_channel_visible(path, target_plot, False)
         elif pointer_action is not None and act == pointer_action:
             self.toggle_pointer_expansion(tree, item, path)
+        elif container_action is not None and act == container_action:
+            self.toggle_container_expansion(tree, item, path)
         elif act == m_del:
             root_item = item
             while root_item.parent(): root_item = root_item.parent()
@@ -270,8 +305,22 @@ class _WindowVariablesMixin:
                 child = item.takeChild(0)
                 del child
             return
-        info = self.type_info_for_path(path)
-        if not info or info.get("kind") != "pointer":
+        pointer_meta = item.data(0, self.POINTER_CHILD_ROLE)
+        container_child_meta = item.data(0, self.CONTAINER_CHILD_ROLE)
+        if isinstance(pointer_meta, dict):
+            info = pointer_meta.get("info")
+            if not isinstance(info, dict):
+                info = runtime_type_by_key(self, pointer_meta.get("info_id"))
+            root_path = pointer_meta.get("display_path") or path
+        elif isinstance(container_child_meta, dict):
+            info = container_child_meta.get("info")
+            if not isinstance(info, dict):
+                info = runtime_type_by_key(self, container_child_meta.get("info_id"))
+            root_path = container_child_meta.get("display_path") or path
+        else:
+            info = self.type_info_for_path(path)
+            root_path = path
+        if not isinstance(info, dict) or info.get("kind") != "pointer":
             return
         target = info.get("target")
         if not isinstance(target, dict):
@@ -316,20 +365,44 @@ class _WindowVariablesMixin:
             return
         for offset, size, node, label in leaves:
             display_label = "*ptr" if label == "*" else label
-            display_path = f"{path}->{label}"
+            display_path = f"{root_path}->{label}"
             child = QTreeWidgetItem([display_label, type_label(node), "读取中..."])
             child.setData(0, Qt.ItemDataRole.UserRole, display_path)
             child.setData(0, self.POINTER_CHILD_ROLE, {
-                "parent": path,
+                "parent": root_path,
                 "offset": offset,
                 "size": size,
-                "info": node,
+                "info_id": register_runtime_type(self, node),
                 "type": type_label(node),
                 "display_path": display_path,
             })
             child.setToolTip(2, "只读指针展开：指向地址变化会自动复验并重试")
             item.addChild(child)
         item.setExpanded(True)
+
+    def toggle_container_expansion(self, tree, item, path):
+        """Expand/collapse a runtime std::vector item as read-only rows."""
+        if item.data(0, self.CONTAINER_EXPANDED_ROLE):
+            while item.childCount():
+                child = item.takeChild(0)
+                del child
+            item.setData(0, self.CONTAINER_EXPANDED_ROLE, False)
+            getattr(self, "container_states", {}).pop(path, None)
+            signatures = getattr(self, "_container_signatures", None)
+            if isinstance(signatures, dict):
+                signatures.pop((path, id(item)), None)
+            return
+        info = self.type_info_for_path(path)
+        if not isinstance(info, dict) or info.get("kind") != "stl_vector":
+            return
+        item.setData(0, self.CONTAINER_EXPANDED_ROLE, True)
+        getattr(self, "container_states", {}).pop(path, None)
+        signatures = getattr(self, "_container_signatures", None)
+        if isinstance(signatures, dict):
+            signatures.pop((path, id(item)), None)
+        item.setExpanded(True)
+        if hasattr(self, "_schedule_table_retry"):
+            self._schedule_table_retry(0)
 
     def quick_add_variable(self):
         name = self.input_name.text().strip()
@@ -557,6 +630,9 @@ class _WindowVariablesMixin:
         if info is not None:
             if not scalar_size(info) or info.get("kind") == "pointer" or (for_slider and info.get("kind") == "enum"):
                 return None
+            if info.get("bit_size"):
+                self._last_variable_write_block_reason = "位域成员当前仅支持只读查看，不支持直接写入"
+                return None
             size = scalar_size(info)
             encoding = int(info.get("encoding", 0) or 0)
             is_float = encoding == 0x04
@@ -652,8 +728,13 @@ class _WindowVariablesMixin:
         path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
         if isinstance(item.data(0, self.POINTER_CHILD_ROLE), dict):
             return
+        if isinstance(item.data(0, self.CONTAINER_CHILD_ROLE), dict):
+            return
         type_info = self.type_info_for_path(path)
-        if type_info is not None and type_info.get("kind") == "pointer":
+        if type_info is not None and (
+            type_info.get("kind") in ("pointer", "stl_vector")
+            or type_info.get("bit_size")
+        ):
             return
         if self._inline_slider_key(tree, path) in self.inline_slider_states:
             return

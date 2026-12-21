@@ -103,7 +103,9 @@ static void jlink_log_callback(const char *message)
 
 static void jlink_error_callback(const char *message)
 {
-    if (message != NULL && message[0] != '\0') {
+    static int emitted = 0;
+    if (message != NULL && message[0] != '\0' && emitted < 5) {
+        ++emitted;
         fprintf(stderr, "J-Link: %s\n", message);
         fflush(stderr);
     }

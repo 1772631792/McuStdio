@@ -59,6 +59,12 @@ class _WindowCloseMixin:
             background = getattr(self, attribute, None)
             if background is not None:
                 setattr(background, "running", False)
+                terminator = getattr(background, "terminate_sampler_child", None)
+                if callable(terminator):
+                    try:
+                        terminator()
+                    except Exception:
+                        pass
 
         sock = getattr(self, "tcl_socket", None)
         if sock is not None:
@@ -139,7 +145,14 @@ class _WindowCloseMixin:
             QMessageBox.information(self, "正在重连", "通信后端正在后台重连，请等待完成后再关闭程序。")
             event.ignore()
             return
-        self.save_workspace_state()
+        try:
+            self.db.conn.execute("PRAGMA busy_timeout=250")
+        except Exception:
+            pass
+        try:
+            self.save_workspace_state()
+        except Exception:
+            pass
         try:
             self._invalidate_plot_history()
         except Exception:
@@ -153,11 +166,11 @@ class _WindowCloseMixin:
         self.backend_suspended = True
         # Keep the total close budget short: these waits run on the GUI thread,
         # and a blocked native read only needs to be retired, not awaited.
-        self.stop_sampling_thread(wait_ms=300)
+        self.stop_sampling_thread(wait_ms=120)
         if hasattr(self, "variable_write_worker"):
             self.variable_write_worker.stop(wait_ms=0)
         if hasattr(self, "history_writer"):
-            self.history_writer.stop(wait_ms=500)
+            self.history_writer.stop(wait_ms=150)
         if not self._shutdown_jlink_started and self.jlink_native_instance is not None:
             self._shutdown_jlink_started = True
             old_link = self.jlink_native_instance

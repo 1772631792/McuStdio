@@ -16,6 +16,7 @@
 - **原生 C 高速采样子进程**：新增 `tools/native_fast_sampler.c` 并编译为 `runtime/fast_sampler.exe`（MinGW x64, -O2）；直接加载 `JLink_x64.dll` 调用 `JLINKARM_SelectUSB/OpenEx/TIF_Select/ExecCommand/SetSpeed/Connect/IsConnected/ReadMem/Close`，QSYS/QPC 高精度时间戳、固定网格节拍、严格波形优先（表格只用空闲余量）；全部缓冲区启动时 malloc/calloc 并检查，所有退出路径统一 cleanup 释放；长度前缀 TCP 二进制帧（'FSMP'，最多512样本/帧），父进程通过 `runtime/fast_sampler.exe` 优先使用，缺失/启动失败回退 Python 子进程。实机 8 kHz 2.2 s：3,111 点 p50≈0.684 ms（当前探针竞争条件），500 Hz 1.5 s p50≈2.000 ms、表格回调 7 次正常。父进程常规采样期间仅处理布局/显式写入时才访问自身 J-Link；表格读取已在子进程。
 - 原生 C 子进程抑制 J-Link 弹窗：`JLINKARM_OpenEx` 现在传入空的日志回调与记录到 stderr 的错误回调，Segger DLL 通信超时不再弹模态窗卡死后台进程；若原生采样子进程异常退出，父进程自动回退进程内快路径并显示警告。
 - 高采样率绘图校验：`_plot_envelope` 按 2 的幂时间列保留首/最小/最大/最后值，测试 30,000 点含 2 ms 尖峰信号，输出时间单调、全局 min/max 与原始一致且尖峰列保留；高采样率波形显示不会漏峰。
+- **修复长时间卡住/关闭卡死**：高速采样子进程增加 1.2 s 无数据看门狗，子进程卡死时立即终止并报告链路丢失/停止采样；`stop()`/标题栏强制关闭/`atexit` 统一立即 kill 子进程与关闭 socket，避免遗留 `fast_sampler.exe` 占用 J-Link；子进程 stderr 改为临时文件避免管道写满阻塞，Python 子进程静默 J-Link 回调；关闭流程工作线程等待缩短（采样 120 ms、历史 150 ms），重试上限由 8 降为 4，关闭前 SQLite `busy_timeout=250 ms` 防止 DB 锁让 GUI 卡死；J-Link 通信超时只记 stderr 不再弹模态框；新增“翻转卡死 worker”关闭测试约 454 ms 完成并正常发出 `session_closed`。
 - 文档与测试：更新测试报告与说明，版本升至 2.5.9；数据库结构未变化，V2.5.8 及更早版本配置可直接使用。
 
 ## [2.5.8] - 2026-12-18

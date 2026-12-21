@@ -86,7 +86,13 @@ def main():
     from .core import jlink_dll_path
 
     dll_path = jlink_dll_path(config["jlink_dll_dir"])
-    link = pylink.JLink(lib=pylink.library.Library(dllpath=dll_path))
+    link = pylink.JLink(
+        lib=pylink.library.Library(dllpath=dll_path),
+        log=lambda message: None,
+        detailed_log=lambda message: None,
+        error=lambda message: None,
+        warn=lambda message: None,
+    )
     link.open()
     link.set_tif(pylink.enums.JLinkInterfaces.SWD)
     link.connect(config["connect_device"], speed=int(config["speed_khz"]))

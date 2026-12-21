@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import math
 import os
 import re
@@ -46,6 +47,21 @@ from .core import (
     stop_managed_openocd,
     validate_openocd_config,
 )
+
+_ACTIVE_SAMPLER_PROCESSES = set()
+
+
+def terminate_sampler_children():
+    for process in list(_ACTIVE_SAMPLER_PROCESSES):
+        try:
+            if process is not None and process.poll() is None:
+                process.kill()
+        except Exception:
+            pass
+
+
+atexit.register(terminate_sampler_children)
+
 
 try:
     import pylink
@@ -2660,11 +2676,15 @@ class HighSpeedSamplingWorker(QThread):
         listener = None
         connection = None
         process = None
+        stderr_file = None
         table_path = ""
         started = False
         stderr_text = ""
         native_exe = self._native_fast_sampler_path()
         native_mode = bool(native_exe)
+        self._sampler_process = None
+        self._sampler_connection = None
+        watchdog_tripped = False
         try:
             try:
                 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2727,21 +2747,25 @@ class HighSpeedSamplingWorker(QThread):
             env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
             creationflags = 0x08000000 if os.name == "nt" else 0
             try:
+                stderr_file = tempfile.TemporaryFile()
                 process = subprocess.Popen(
                     command,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
+                    stderr=stderr_file,
                     cwd=root,
                     env=env,
                     creationflags=creationflags,
                 )
+                self._sampler_process = process
+                _ACTIVE_SAMPLER_PROCESSES.add(process)
                 if native_mode:
                     process.stdin.write(("\n".join(config_lines) + "\n\n").encode("utf-8"))
                 else:
                     process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
                 process.stdin.flush()
                 connection, _addr = listener.accept()
+                self._sampler_connection = connection
                 try:
                     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
@@ -2794,8 +2818,10 @@ class HighSpeedSamplingWorker(QThread):
                     pass
 
             publish_table()
+            last_frame_time = time.perf_counter()
 
             def recv_exact(count):
+                nonlocal watchdog_tripped
                 chunks = bytearray()
                 while len(chunks) < count:
                     if not self.running:
@@ -2803,6 +2829,10 @@ class HighSpeedSamplingWorker(QThread):
                     try:
                         part = connection.recv(count - len(chunks))
                     except socket.timeout:
+                        if time.perf_counter() - last_frame_time > 1.2:
+                            watchdog_tripped = True
+                            self.terminate_sampler_child()
+                            return None
                         publish_table()
                         self._service_jlink_auxiliary(
                             link, wave_items, aux, enable_table=False
@@ -2825,6 +2855,7 @@ class HighSpeedSamplingWorker(QThread):
                 raw = recv_exact(frame_length)
                 if raw is None:
                     break
+                last_frame_time = time.perf_counter()
                 if native_mode:
                     if len(raw) < 20:
                         raise RuntimeError("native fast sampler frame too short")
@@ -2884,18 +2915,25 @@ class HighSpeedSamplingWorker(QThread):
                 )
             if self.running and not started:
                 try:
-                    stderr_text = (process.stderr.read() or b"").decode(
+                    stderr_file.seek(0)
+                    stderr_text = stderr_file.read(8192).decode(
                         "utf-8", errors="replace"
                     ).strip()
                 except Exception:
                     stderr_text = ""
                 return False
-            if self.running and started:
-                self._report_warning(
-                    "高速采样子进程已退出，已回退进程内快路径"
-                    + (f"：{stderr_text}" if stderr_text else "")
+            if self.running and (started or watchdog_tripped):
+                reason = (
+                    "高速采样子进程无响应，已停止采样"
+                    if watchdog_tripped else
+                    "高速采样子进程已退出，已停止采样"
                 )
-                return False
+                if stderr_text:
+                    reason += f"：{stderr_text.splitlines()[-1]}"
+                self._report_warning(reason)
+                self.is_link_alive = False
+                self._report_link_lost(reason)
+                return True
             return started
         except Exception as exc:  # noqa: BLE001
             if not started:
@@ -2903,6 +2941,8 @@ class HighSpeedSamplingWorker(QThread):
             self._report_warning(f"高速采样子进程异常：{exc}")
             return True
         finally:
+            self._sampler_connection = None
+            self._sampler_process = None
             if table_path:
                 for stale in (table_path, table_path + ".tmp"):
                     try:
@@ -2914,7 +2954,13 @@ class HighSpeedSamplingWorker(QThread):
                     connection.close()
                 except Exception:
                     pass
+            if stderr_file is not None:
+                try:
+                    stderr_file.close()
+                except Exception:
+                    pass
             if process is not None:
+                _ACTIVE_SAMPLER_PROCESSES.discard(process)
                 try:
                     if process.stdin is not None:
                         process.stdin.close()
@@ -2922,16 +2968,13 @@ class HighSpeedSamplingWorker(QThread):
                     pass
                 if process.poll() is None:
                     try:
-                        process.terminate()
-                    except Exception:
-                        pass
-                try:
-                    process.wait(timeout=1.5)
-                except Exception:
-                    try:
                         process.kill()
                     except Exception:
                         pass
+                try:
+                    process.wait(timeout=0.5)
+                except Exception:
+                    pass
 
     def _run_jlink_fast_loop(self, link, parsed_channels):
         """Max-throughput native J-Link polling loop using direct ReadMem.
@@ -3588,10 +3631,25 @@ class HighSpeedSamplingWorker(QThread):
             else:
                 self.active_socket = None
 
+    def terminate_sampler_child(self):
+        process = getattr(self, "_sampler_process", None)
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        connection = getattr(self, "_sampler_connection", None)
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
     def stop(self, wait_ms=250):
         self.running = False
         with self._batch_lock:
             self._pending_batch = []
+        self.terminate_sampler_child()
         sock = self.active_socket
         if sock:
             try:

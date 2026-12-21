@@ -59,7 +59,7 @@ class MCUStudioWindow(
     # A backend thread wedged inside a vendor DLL call never finishes; retrying
     # the graceful close forever makes the window impossible to close.  After
     # this many 250 ms retries the exit is forced.
-    CLOSE_RETRY_LIMIT = 8
+    CLOSE_RETRY_LIMIT = 4
 
 
 def run_application() -> int:

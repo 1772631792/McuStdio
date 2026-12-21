@@ -458,7 +458,7 @@ class _WindowLifecycleMixin:
             self.resize(width, height)
             if avail is not None:
                 x = avail.x() + (avail.width() - width) // 2
-                y = avail.y() + max(24, int(avail.height() * 0.05))
+                y = avail.y() + max(12, int(avail.height() * 0.03))
                 self.move(x, min(y, avail.y() + avail.height() - height - 24))
 
     def init_ui(self):

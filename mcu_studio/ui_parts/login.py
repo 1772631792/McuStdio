@@ -101,7 +101,7 @@ class LoginConfigDialog(QDialog):
             height = min(height, max(520, avail.height() - 24))
             self.resize(width, height)
             x = avail.x() + (avail.width() - width) // 2
-            top_offset = max(16, int(avail.height() * 0.06))
+            top_offset = max(12, int(avail.height() * 0.03))
             y = avail.y() + top_offset
             max_y = avail.y() + avail.height() - height - 24
             if max_y >= avail.y():

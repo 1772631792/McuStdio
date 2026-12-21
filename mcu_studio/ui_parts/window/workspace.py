@@ -325,6 +325,7 @@ class _WindowWorkspaceMixin:
         tree.addTopLevelItem(item)
 
     def _rebuild_debug_trees(self):
+        self._reset_inline_slider_widgets()
         for tree in self.debug_trees.values():
             tree.clear()
         self.inline_slider_widgets.clear()

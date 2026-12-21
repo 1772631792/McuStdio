@@ -148,7 +148,7 @@ class _WindowSamplingMixin:
                 if source is self.worker else None
             )
             if table_requests:
-                worker.set_table_requests(table_requests, 0.05)
+                worker.set_table_requests(table_requests, 0.2)
             worker.start()
             self._sync_runtime_layout_requests()
 
@@ -476,8 +476,16 @@ class _WindowSamplingMixin:
         candidates = []
         channel_index_by_path = {path: idx for idx, path in enumerate(self.ch_paths)}
         sliders_by_path = {}
-        for widget in self.inline_slider_widgets.values():
-            sliders_by_path.setdefault(widget.path, []).append(widget)
+        for key, widget in list(self.inline_slider_widgets.items()):
+            try:
+                widget_path = widget.path
+            except RuntimeError:
+                # The old tree item/widget was deleted (e.g. after ELF reload);
+                # drop the stale wrapper so it can never break table refresh.
+                self.inline_slider_widgets.pop(key, None)
+                self.inline_slider_contexts.pop(key, None)
+                continue
+            sliders_by_path.setdefault(widget_path, []).append(widget)
 
         def collect_item(item, t_idx, tree):
             if item.data(0, self.SLIDER_CONTROL_ROLE):
@@ -761,7 +769,7 @@ class _WindowSamplingMixin:
             worker = getattr(self, "worker", None)
             if worker is not None:
                 try:
-                    worker.set_table_requests([], 0.05)
+                    worker.set_table_requests([], 0.2)
                 except (RuntimeError, AttributeError):
                     pass
             return
@@ -790,14 +798,14 @@ class _WindowSamplingMixin:
             unified_worker = getattr(self, "worker", None)
             if unified_worker is not None:
                 try:
-                    unified_worker.set_table_requests(table_requests, 0.05)
+                    unified_worker.set_table_requests(table_requests, 0.2)
                 except (RuntimeError, AttributeError):
                     pass
                 return
         if unified_worker is not None:
             self._sampling_table_requests = table_requests
             try:
-                unified_worker.set_table_requests(table_requests, 0.05)
+                unified_worker.set_table_requests(table_requests, 0.2)
             except (RuntimeError, AttributeError):
                 pass
             return

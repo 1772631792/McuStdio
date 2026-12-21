@@ -4,6 +4,7 @@ V2.5.8 增强 C++ 对象调试能力，支持继承成员、位域、`std::array
 
 ## 主要更新
 
+- **5 Hz 表刷新与烧录后恢复修复**：变量表固定约 5 Hz 刷新（0.2 s 对齐调度），波形仍使用独立高速档位；修复烧录或重新提取 ELF 后变量停留在“读取中...”以及内联滑条消失的问题（重建树前释放旧滑条控件、清理上下文并恢复滑条）。
 - **ELF 符号表提取回退**：变量列表改为以符号表为权威来源（STT_OBJECT + 本地可写 STT_NOTYPE 数据符号），DWARF 仅用于补类型；支持编译器改名后的 static/static volatile 变量（`name.4`、`_ZL...`）、DWARF 位置缺失时按地址/名称匹配、无 DWARF 时按符号大小推断基础类型，解决 `static volatile` 时有时无/漏提取。
 - **C++ / STL 类型解析增强**：支持 C++ `class`、基类继承成员、引用类型、位域、`std::array`（按 `T[N]` 下标展开）、`std::tuple/pair/optional/variant` 以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`、`unique_ptr/shared_ptr/weak_ptr` 的 DWARF 布局识别；位域按位宽/位偏移解码显示（只读）。
 - **多态对象 RTTI 动态类型**：解析 ELF 符号表中的 typeinfo 与 DWARF 类类型，运行期从虚表指针读取 RTTI，将基类指针/智能指针自动解析为实际派生类并显示其字段，识别失败自动回退静态类型；为基础 libc++ `std::vector` 增加 `__begin_/__end_` 布局识别。

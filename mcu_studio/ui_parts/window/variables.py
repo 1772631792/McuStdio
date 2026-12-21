@@ -618,6 +618,17 @@ class _WindowVariablesMixin:
         self.inline_slider_states[key] = dict(state)
         self._save_inline_slider_states()
 
+    def _reset_inline_slider_widgets(self):
+        """Detach inline slider widgets before their tree items are cleared."""
+        for key in list(self.inline_slider_widgets.keys()):
+            try:
+                self._remove_inline_slider_widget(key)
+            except RuntimeError:
+                self.inline_slider_widgets.pop(key, None)
+                self.inline_slider_contexts.pop(key, None)
+        self.inline_slider_widgets.clear()
+        self.inline_slider_contexts.clear()
+
     def _remove_inline_slider_widget(self, key):
         widget = self.inline_slider_widgets.pop(key, None)
         context = self.inline_slider_contexts.pop(key, None)

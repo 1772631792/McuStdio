@@ -1592,7 +1592,7 @@ class HighSpeedSamplingWorker(QThread):
         # Multi-rate table consumer (visible watch rows, ~20 Hz by default).
         self._table_lock = threading.Lock()
         self._table_requests = []
-        self._table_interval = 0.05
+        self._table_interval = 0.2
         self._table_version = 0
         self._table_cursor = 0
         self._cycle_skipped_keys = set()
@@ -1637,7 +1637,7 @@ class HighSpeedSamplingWorker(QThread):
         with self._batch_lock:
             self._batch_in_flight = False
 
-    def set_table_requests(self, requests, interval=0.05):
+    def set_table_requests(self, requests, interval=0.2):
         """Publish the currently visible watch-table scalar reads."""
         cleaned = []
         seen = set()
@@ -1654,9 +1654,9 @@ class HighSpeedSamplingWorker(QThread):
             if len(cleaned) >= SAMPLING_MAX_TABLE_REQUESTS:
                 break
         try:
-            interval = max(0.02, float(interval or 0.05))
+            interval = max(0.02, float(interval or 0.2))
         except (TypeError, ValueError):
-            interval = 0.05
+            interval = 0.2
         with self._table_lock:
             if cleaned != self._table_requests:
                 self._table_requests = cleaned
@@ -2287,11 +2287,14 @@ class HighSpeedSamplingWorker(QThread):
                 table_requests, table_interval, _table_version = self._snapshot_table_requests()
                 selected_table = []
                 table_due = False
-                if table_requests and time.perf_counter() >= next_table_due:
+                if table_requests and time.perf_counter() + 1e-6 >= next_table_due:
                     selected_table, self._table_cursor = self._select_table_requests(
                         openocd_mode, wave_items, table_requests
                     )
-                    next_table_due = time.perf_counter() + table_interval
+                    # Anchor to cycle_start: setting it after the read would put
+                    # next_table_due a few ms past the next loop wake-up and skip
+                    # every other table refresh (halving the target Hz).
+                    next_table_due = cycle_start + table_interval
                     table_due = bool(selected_table)
                 items = list(wave_items)
                 if table_due:

@@ -129,6 +129,7 @@ class _WindowElfMixin:
             self._runtime_items = {}
             self._last_good_table_values = {}
 
+            self._reset_inline_slider_widgets()
             for tree in self.debug_trees.values():
                 tree.clear()
             self.load_history_from_db(remove_missing=source in ("flash", "manual", "reconnect"))

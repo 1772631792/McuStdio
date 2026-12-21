@@ -240,7 +240,6 @@ class LoginConfigDialog(QDialog):
             (2000, "2 MHz"),
             (4000, "4 MHz"),
             (8000, "8 MHz"),
-            (12000, "12 MHz"),
         ):
             self.adapter_speed_combo.addItem(label, speed_khz)
         self.adapter_speed_combo.setToolTip(
@@ -421,7 +420,7 @@ class LoginConfigDialog(QDialog):
                 if is_jlink else
                 "OpenOCD 默认适配器速度 1 MHz（跟随配置文件）；正常使用无需修改。\n"
             )
-            + "需要更快下载或采样时可选择 1/2/4/8/12 MHz，速度过高可能导致连接不稳定。"
+            + "需要更快下载或采样时可选择 1/2/4/8 MHz，速度过高可能导致连接不稳定。"
         )
         self.jlink_dir_edit.setEnabled(is_jlink)
         self.btn_jl_dir.setEnabled(is_jlink)
@@ -783,12 +782,11 @@ class LoginConfigDialog(QDialog):
         except ValueError:
             saved_speed = 0
         speed_index = self.adapter_speed_combo.findData(saved_speed)
-        if speed_index < 0 and saved_speed > 0:
-            self.adapter_speed_combo.addItem(
-                f"{saved_speed / 1000:g} MHz", saved_speed
-            )
-            speed_index = self.adapter_speed_combo.count() - 1
-        self.adapter_speed_combo.setCurrentIndex(speed_index if speed_index >= 0 else 0)
+        if speed_index < 0:
+            # Previously saved 12 MHz (removed from supported options) falls
+            # back to the safe default (4 MHz for J-Link).
+            speed_index = 0
+        self.adapter_speed_combo.setCurrentIndex(speed_index)
 
     def open_ai_access_dialog(self):
         from .mcp_dialog import McpAccessDialog

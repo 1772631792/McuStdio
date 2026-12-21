@@ -339,7 +339,8 @@ def validate_imports_and_elf_helpers() -> None:
             and not hasattr(login, "adapter_speed_edit")
             and default_speed == 0
             and selected_speed == 8000
-            and login.adapter_speed_combo.findData(12000) >= 0
+            and login.adapter_speed_combo.findData(12000) < 0
+            and login.adapter_speed_combo.findData(8000) >= 0
             and "4 MHz" in jlink_default_label
             and "1 MHz" in openocd_default_label,
             "configuration uses automatic probe selection with default adapter speed and optional faster presets",

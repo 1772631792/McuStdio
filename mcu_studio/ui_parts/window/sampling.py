@@ -199,7 +199,10 @@ class _WindowSamplingMixin:
                     f" · 目标 {target_hz:g} Hz，探针吞吐不足，"
                     f"已自动降速到约 {effective_hz:.1f} Hz"
                 )
-        text += "\n提示：SWD 轮询无法保证 8 kHz 级别高速采样，高目标会自动降速；CSV 中为实际采样时间戳"
+        text += (
+            "\n提示：SWD 轮询无法保证 8 kHz 级别高速采样，高目标会自动降速；"
+            "CSV 中为实际采样时间戳；严格优先波形模式下高速饱和时表格仅在采样空闲时刷新"
+        )
         if label is not None:
             if throttled and pacing:
                 label.setText(f"实际 {rate:.0f} Hz / 目标 {pacing[0]:g} Hz")

@@ -62,7 +62,10 @@ def _build_decoders(channels, blocks):
 def _raise_process_priority():
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000)
+        handle = kernel32.GetCurrentProcess()
+        # HIGH_PRIORITY_CLASS (0x80); fall back to ABOVE_NORMAL if denied.
+        if not kernel32.SetPriorityClass(handle, 0x00000080):
+            kernel32.SetPriorityClass(handle, 0x00008000)
     except Exception:
         pass
 
@@ -88,6 +91,11 @@ def main():
     link.set_tif(pylink.enums.JLinkInterfaces.SWD)
     link.connect(config["connect_device"], speed=int(config["speed_khz"]))
     reader = link._dll.JLINKARM_ReadMem
+    try:
+        reader.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        reader.restype = ctypes.c_int32
+    except Exception:
+        pass
     channels = list(config["channels"])
     specs = _build_decoders(channels, list(config["blocks"]))
     target_interval = max(0.0, float(config.get("target_interval", 0.0)))
@@ -199,14 +207,10 @@ def main():
                         slack = next_deadline - time.perf_counter()
                     if cursor - base_cursor >= len(table_requests):
                         break
-                if not reads:
-                    # Saturated target: still advance the table by one field.
-                    key, address, size = table_requests[base_cursor]
-                    try:
-                        reads.append((key, read_table_bytes(address, size)))
-                        cursor += 1
-                    except Exception:
-                        reads = []
+                # Strict waveform-first mode: when the requested sampling rate
+                # saturates the probe there is no slack, so table reads wait
+                # until a later cycle has idle time instead of stalling a
+                # waveform sample.
                 if reads:
                     table_cursor = cursor % len(table_requests)
                     next_table_due = time.perf_counter() + table_interval

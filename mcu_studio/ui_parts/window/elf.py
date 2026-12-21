@@ -70,6 +70,10 @@ class _WindowElfMixin:
         self.restore_workspace_state()
         self.workspace_restore_in_progress = False
         self.initial_workspace_loaded = True
+        # Kick the table refresher immediately after restoring saved names so
+        # a worker created earlier (before the ELF finished parsing) cannot
+        # leave restored rows at "读取中...".
+        QTimer.singleShot(0, self.low_speed_tree_refresh)
         self.schedule_workspace_save()
 
     def _parse_elf_in_background(self, elf_path):

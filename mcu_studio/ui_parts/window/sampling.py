@@ -697,10 +697,23 @@ class _WindowSamplingMixin:
                 return
 
             tab_vars = db_vars_by_tab.get(t_idx, {})
-            if path not in tab_vars:
-                return
-            offset, base_var, _v_type = tab_vars[path]
-            absolute_address = self.resolve_saved_variable_address(path, offset, base_var)
+            absolute_address = None
+            if path in tab_vars:
+                offset, base_var, _v_type = tab_vars[path]
+                absolute_address = self.resolve_saved_variable_address(path, offset, base_var)
+            else:
+                # Name-first fallback: even if the saved DB row for this tab is
+                # missing or stale, resolve the current ELF symbol directly so
+                # an existing watch never remains stuck at "读取中...".
+                try:
+                    absolute_address = int(self.elf_db.resolve(path)[0])
+                except Exception:  # noqa: BLE001
+                    absolute_address = None
+                if absolute_address is None:
+                    if item.text(2) == "读取中...":
+                        item.setText(2, "未找到")
+                        item.setToolTip(2, "当前 ELF 映射中找不到该变量名称，请重新提取 ELF")
+                    return
             if absolute_address is None:
                 if item.text(2) != "ELF 未找到":
                     item.setText(2, "ELF 未找到")
@@ -717,24 +730,31 @@ class _WindowSamplingMixin:
                  (read_key, absolute_address, size))
             )
 
+        def iter_tree_items(tree, limit=512):
+            stack = [
+                tree.topLevelItem(i)
+                for i in range(tree.topLevelItemCount() - 1, -1, -1)
+            ]
+            emitted = 0
+            while stack and emitted < limit:
+                item = stack.pop()
+                if item is None or item.isHidden():
+                    continue
+                yield item
+                emitted += 1
+                if item.isExpanded() and item.childCount():
+                    for index in range(item.childCount() - 1, -1, -1):
+                        stack.append(item.child(index))
+
         for tab_index in sorted(active_tabs):
             tree = self.debug_trees.get(tab_index)
             if not (tree and tree.isVisible()):
                 continue
-            # Walk only rows currently inside the viewport (expanded children
-            # included), mirroring EmberProbe's visible/expanded-only sampling
-            # instead of touching every top-level row on each tick.
-            viewport_height = tree.viewport().height()
-            index = tree.indexAt(QPoint(0, 0))
-            while index.isValid():
-                item = tree.itemFromIndex(index)
-                if item is None:
-                    break
-                rect = tree.visualItemRect(item)
-                if rect.isValid() and rect.top() > viewport_height:
-                    break
+            # Walk every expanded row in visible tabs (bounded), independent of
+            # scroll clipping, so a selected/partially visible first row can
+            # never stay at "读取中..." forever.
+            for item in iter_tree_items(tree):
                 collect_item(item, tab_index, tree)
-                index = tree.indexBelow(index)
 
         if not candidates:
             self._sampling_table_requests = []

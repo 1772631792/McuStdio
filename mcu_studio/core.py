@@ -614,7 +614,7 @@ def build_openocd_flash_program_command(elf_path, speed_khz, program_args="verif
         + FLASH_SLOW_PROC
         + r"proc _mcu_flash_program {file} { "
         + f"set ::_mcu_flash_khz {khz}; set ::_mcu_flash_base 0; "
-        + r'local proc reset {args} { echo MCU_FLASH_STAGE=reset_[lindex $args 0]; upcall reset {*}$args }; '
+        + r'local proc reset {args} { if {[llength $args] == 0} { set args [list run] }; echo MCU_FLASH_STAGE=reset_[lindex $args 0]; upcall reset {*}$args }; '
         + r'local proc flash {args} { if {[llength $args] != 3 || [lindex $args 0] ne "write_image" '
         + r'|| [lindex $args 1] ne "erase"} { return [upcall flash {*}$args] }; '
         + r"set ::_mcu_flash_base [_mcu_flash_boost $::_mcu_flash_khz]; "

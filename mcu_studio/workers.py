@@ -585,7 +585,9 @@ class ElfFlashWorker(QThread):
                     script.write("r\n")
                     script.write(f'loadfile "{self.elf_path}"\n')
                     if self.reset_after_flash:
+                        # J-Link Commander 'r' resets and halts; 'g' resumes.
                         script.write("r\n")
+                        script.write("g\n")
                     script.write("qc\n")
                 creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                 process_env = os.environ.copy()
@@ -683,11 +685,22 @@ class ElfFlashWorker(QThread):
                 link = self._reconnect_without_reset()
             except Exception as exc:
                 message += f"\n\n烧录后非复位重连失败：{exc}"
-            if skipped and link is not None and self.reset_after_flash:
+            if link is not None and self.reset_after_flash:
+                if skipped:
+                    try:
+                        try:
+                            link.reset(halt=False)
+                        except TypeError:
+                            link.reset()
+                    except Exception as exc:
+                        message += f"\n\n复位目标失败：{exc}"
+                # pyLink reset() / J-Link Commander 'r' can leave the core
+                # halted. restart() is a no-op when already running and resumes
+                # it when halted, guaranteeing the firmware executes after flash.
                 try:
-                    link.reset()
+                    link.restart()
                 except Exception as exc:
-                    message += f"\n\n复位目标失败：{exc}"
+                    message += f"\n\n启动目标运行失败：{exc}"
             self.finished_signal.emit(success, message, link)
 
 

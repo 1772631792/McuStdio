@@ -30,7 +30,7 @@
 
 ## V2.5.8 重点更新
 
-- **ELF 变量提取更稳**：以 ELF 符号表为主、DWARF 补类型，支持 `static volatile` 本地变量、编译器重命名符号（`name.4` / `_ZL...`）及无 DWARF 位置时的按地址/名称回退，并按符号大小推断基础类型。
+- **ELF 变量提取更稳**：以 ELF 符号表为主、DWARF 补类型，支持 `static volatile` 本地变量、编译器重命名符号（`name.4` / `_ZL...`）、DWARF5 `DW_OP_addrx`、按 `DW_AT_decl_file` 归属源文件与重名区分；新增解析预算/诊断、函数符号表与地址行表查询；无 DWARF 位置时按地址/名称回退并按符号大小推断基础类型。
 - **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；多态对象指针可按虚表/RTTI 识别实际动态类型，位域、指针和容器展开均为只读，不影响原有写入保护。
 - **多层指针与 STL 运行期展开**：指针可逐层展开链式结构（如 `ptr->next->next`），每层读取后复验描述符，指针变化自动丢弃旧值并重试；STL 容器/智能指针右键“展开容器/对象内容（只读）”，由采样 worker 在后台按预算缓存布局（链表/红黑树/哈希链/deque 等），结构变化时自动复验重建，叶子值继续走批量读取，带超时、循环引用、地址范围和行数上限保护。
 - **烧录自动提速与降速回退**：OpenOCD 按探针类型尝试提高烧录时钟（ST-Link 24 MHz / J-Link 15 MHz / CMSIS-DAP 10 MHz，或使用已配置的适配器速度），CPUID 校验通过后高速烧录；提速失败自动恢复基础速度重烧。J-Link 原生烧录同样先尝试高速档，失败自动回到正常速度重试并提示降速结果。

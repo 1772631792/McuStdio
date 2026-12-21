@@ -314,7 +314,19 @@ class ElfVariableDialog(QDialog):
         shown = min(matched, self.MAX_VISIBLE_RESULTS)
         result_text = f"{shown}/{matched}" if matched > self.MAX_VISIBLE_RESULTS else str(shown)
         source_text = self.current_source or "全部文件"
-        self.elf_status.setText(f"{source_text}  ·  显示 {result_text} 个变量")
+        status_text = f"{source_text}  ·  显示 {result_text} 个变量"
+        diagnostics = list(getattr(self.elf_db, "diagnostics", []) or [])
+        functions = list(getattr(self.elf_db, "functions", []) or [])
+        line_entries = list(getattr(self.elf_db, "line_entries", []) or [])
+        if diagnostics:
+            status_text += f"  ·  {len(diagnostics)} 条诊断"
+        self.elf_status.setText(status_text)
+        tip_lines = [f"{len(functions)} 个函数 · {len(line_entries)} 条行表记录"]
+        tip_lines.extend(
+            f"[{item.get('code', 'INFO')}] {item.get('message', '')}"
+            for item in diagnostics
+        )
+        self.elf_status.setToolTip("\n".join(tip_lines))
 
     def replace_elf_database(self, elf_db):
         self.elf_db = elf_db

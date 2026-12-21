@@ -42,6 +42,13 @@ else:
 
 MAX_ARRAY_ELEMENTS = 4096
 MAX_TYPE_DEPTH = 24
+ELF_MAX_FILE_BYTES = 512 * 1024 * 1024
+ELF_MAX_SYMBOLS = 200000
+ELF_MAX_CUS = 4096
+ELF_MAX_DIES = 1500000
+ELF_MAX_DWARF_VARIABLES = 100000
+ELF_MAX_LINE_ENTRIES = 200000
+ELF_PARSE_BUDGET_SECONDS = 30.0
 TCL_TERMINATOR = b"\x1a"
 PORTABLE_MARKER = "portable-mode.flag"
 
@@ -1098,10 +1105,46 @@ class ElfDatabase:
         self.writable_ranges = []
         self.pointer_size = 4
         self.rtti_types = {}
+        self.diagnostics = []
+        self.functions = []
+        self.line_entries = []
 
     @staticmethod
     def _text(value, default=""):
         return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (str(value) if value is not None else default)
+
+    def _diag(self, code, message, severity="warning"):
+        if len(self.diagnostics) >= 100:
+            return
+        entry = {"code": str(code), "severity": str(severity), "message": str(message)}
+        if entry not in self.diagnostics:
+            self.diagnostics.append(entry)
+
+    def lookup_function(self, address):
+        """Return the nearest function symbol covering address, if known."""
+        address = int(address) & ~1
+        best = None
+        for function in self.functions:
+            start = int(function.get("address", 0) or 0)
+            size = int(function.get("size", 0) or 0)
+            if start <= address and (size <= 0 or address < start + size):
+                if best is None or start >= int(best.get("address", 0) or 0):
+                    best = function
+        return best
+
+    def address_to_line(self, address):
+        """Map an instruction address to the nearest recorded (source, line)."""
+        address = int(address)
+        import bisect
+        entries = self.line_entries
+        if not entries:
+            return None
+        addresses = [entry[0] for entry in entries]
+        index = bisect.bisect_right(addresses, address) - 1
+        if index < 0:
+            return None
+        line_address, source_file, line_number = entries[index]
+        return {"source_file": source_file, "line": int(line_number), "address": int(line_address)}
 
     def _member_offset(self, attr):
         if attr is None: return 0
@@ -1817,8 +1860,34 @@ class ElfDatabase:
         symbol_entries = []
         rtti_types = {}
         rtti_wanted = {}
+        functions = []
+        line_entries = []
+        self.diagnostics = []
+        self.rtti_types = {}
+        self.functions = []
+        self.line_entries = []
+        try:
+            file_size = os.path.getsize(path)
+        except OSError:
+            file_size = 0
+        if file_size > ELF_MAX_FILE_BYTES:
+            raise RuntimeError(
+                f"ELF/AXF 文件过大（{file_size / (1024 * 1024):.1f} MB，"
+                f"上限 {ELF_MAX_FILE_BYTES // (1024 * 1024)} MB）"
+            )
+        parse_deadline = time.monotonic() + ELF_PARSE_BUDGET_SECONDS
         with open(path, "rb") as stream:
-            elf = ELFFile(stream)
+            try:
+                elf = ELFFile(stream)
+            except Exception as exc:  # noqa: BLE001
+                self._diag("ELF_INVALID", f"不是有效的 ELF/AXF 文件：{exc}", "error")
+                raise RuntimeError(f"ELF/AXF 解析失败：{exc}") from exc
+            machine = elf.header.get("e_machine", "")
+            if machine not in ("EM_ARM", 40):
+                self._diag(
+                    "NON_ARM",
+                    f"e_machine={machine} 非 ARM，解析结果可能不准确",
+                )
             self.pointer_size = 4 if int(elf.elfclass) == 32 else 8
             allocated_ranges = []
             writable_ranges = []
@@ -1835,20 +1904,41 @@ class ElfDatabase:
             def address_is_allocated(address):
                 return any(start <= int(address) < end for start, end in allocated_ranges)
 
+            symbol_count = 0
+            symbol_budget_hit = False
+            current_object_file = ""
             for section in elf.iter_sections():
                 if section.header.sh_type not in ("SHT_SYMTAB", "SHT_DYNSYM"): continue
                 for symbol in section.iter_symbols():
+                    if symbol_count >= ELF_MAX_SYMBOLS:
+                        symbol_budget_hit = True
+                        break
+                    symbol_count += 1
                     entry = symbol.entry
                     symbol_name = symbol.name or ""
                     st_type = entry["st_info"]["type"]
                     st_bind = entry["st_info"]["bind"]
                     shndx = entry["st_shndx"]
+                    if st_type == "STT_FILE" and st_bind == "STB_LOCAL":
+                        current_object_file = symbol_name
+                        continue
                     if not symbol_name or shndx in ("SHN_UNDEF", "SHN_ABS"):
                         continue
                     value = int(entry["st_value"])
+                    size = int(entry.get("st_size", 0) or 0)
+                    if st_type == "STT_FUNC":
+                        function_address = (value & ~1) if value else 0
+                        if function_address and address_is_allocated(function_address):
+                            functions.append({
+                                "name": symbol_name,
+                                "address": function_address,
+                                "size": size,
+                                "local": st_bind == "STB_LOCAL",
+                                "object_file": current_object_file,
+                            })
+                        continue
                     if not address_is_allocated(value):
                         continue
-                    size = int(entry.get("st_size", 0) or 0)
                     section_flags = 0
                     if isinstance(shndx, int):
                         try:
@@ -1874,21 +1964,42 @@ class ElfDatabase:
                             "address": value,
                             "size": size,
                             "local": st_bind == "STB_LOCAL",
+                            "object_file": current_object_file,
                         })
+                if symbol_budget_hit:
+                    break
+            if symbol_budget_hit:
+                self._diag(
+                    "SYMBOL_BUDGET",
+                    f"符号数量超过上限 {ELF_MAX_SYMBOLS}，其余符号已跳过",
+                )
             pending_types = {}
             if elf.has_dwarf_info():
-                dwarf = elf.get_dwarf_info(); self._expr_parser = DWARFExprParser(dwarf.structs); self._type_cache = {}
+                try:
+                    dwarf = elf.get_dwarf_info()
+                    self._expr_parser = DWARFExprParser(dwarf.structs)
+                    self._type_cache = {}
+                except Exception as exc:  # noqa: BLE001
+                    dwarf = None
+                    self._diag("DWARF_INVALID", f"DWARF 初始化失败：{exc}")
 
-                def variable_address(variable_die):
+                def variable_address(variable_die, cu):
                     location = variable_die.attributes.get("DW_AT_location")
-                    if location is None: return None
-                    try:
-                        if describe_form_class(location.form) not in ("exprloc", "block"): return None
-                        operations = self._expr_parser.parse_expr(location.value)
-                        address_op = next((op for op in operations if op.op_name == "DW_OP_addr"), None)
-                        return int(address_op.args[0]) if address_op and address_op.args else None
-                    except Exception:
+                    if location is None:
                         return None
+                    try:
+                        if describe_form_class(location.form) not in ("exprloc", "block"):
+                            return None
+                        operations = self._expr_parser.parse_expr(location.value)
+                        for operation in operations:
+                            if operation.op_name == "DW_OP_addr" and operation.args:
+                                return int(operation.args[0])
+                            if operation.op_name in ("DW_OP_addrx", "DW_OP_GNU_addr_index") and operation.args:
+                                index = int(operation.args[0])
+                                return int(dwarf.get_addr(cu, index))
+                    except Exception:  # noqa: BLE001
+                        return None
+                    return None
 
                 def resolve_symbol_address(variable_name, is_static):
                     exact = [entry for entry in symbol_entries
@@ -1909,10 +2020,23 @@ class ElfDatabase:
                     addresses = {entry["address"] for entry in candidates}
                     return next(iter(addresses)) if len(addresses) == 1 else None
 
+                def has_symbol_candidate(variable_name):
+                    for entry in symbol_entries:
+                        name = entry["name"]
+                        if (name == variable_name
+                                or name.startswith(variable_name + ".")
+                                or (name.startswith("_ZL")
+                                    and self._decode_local_static_name(name) == variable_name)):
+                            return True
+                    return False
+
+                pending_types = {}
+
                 def unique_storage_alias(variable_name, source_file, address):
                     stem = os.path.splitext(os.path.basename(source_file or "static"))[0]
                     stem = re.sub(r"\W+", "_", stem).strip("_") or "static"
-                    if stem[0].isdigit(): stem = f"file_{stem}"
+                    if stem[0].isdigit():
+                        stem = f"file_{stem}"
                     candidate = f"{stem}__{variable_name}"
                     suffix = 2
                     while candidate in symbols and symbols[candidate] != address:
@@ -1920,65 +2044,251 @@ class ElfDatabase:
                         suffix += 1
                     return candidate
 
-                for cu in dwarf.iter_CUs():
-                    top_die = cu.get_top_DIE()
-                    source_attr = top_die.attributes.get("DW_AT_name")
-                    source_file = os.path.basename(self._text(source_attr.value)) if source_attr else ""
-                    for die in cu.iter_DIEs():
-                        if (die.tag in ("DW_TAG_structure_type", "DW_TAG_class_type")
-                                and "DW_AT_name" in die.attributes
-                                and not die.attributes.get("DW_AT_declaration")):
-                            class_name = self._text(die.attributes["DW_AT_name"].value)
-                            if class_name in rtti_wanted:
-                                parsed_class = self._parse_type(die)
-                                self._refresh_type_labels(parsed_class)
-                                for rtti_address in rtti_wanted[class_name]:
-                                    rtti_types[int(rtti_address)] = dict(parsed_class)
-                        if die.tag != "DW_TAG_variable": continue
-                        if die.attributes.get("DW_AT_declaration") and die.attributes["DW_AT_declaration"].value: continue
-                        declaration = die.get_DIE_from_attribute("DW_AT_specification") if "DW_AT_specification" in die.attributes else None
-                        n = die.attributes.get("DW_AT_name") or (declaration.attributes.get("DW_AT_name") if declaration else None)
-                        if not n: continue
-                        variable_name = self._text(n.value)
-                        type_die = die if "DW_AT_type" in die.attributes else declaration
-                        if type_die is None or "DW_AT_type" not in type_die.attributes: continue
-                        external = die.attributes.get("DW_AT_external") or (declaration.attributes.get("DW_AT_external") if declaration else None)
-                        is_static = not bool(external and external.value)
-                        address = variable_address(die)
-                        if address is None:
-                            address = resolve_symbol_address(variable_name, is_static)
-                        if address is None:
-                            address = symbols.get(variable_name)
-                        parsed_type = self._parse_type(type_die.get_DIE_from_attribute("DW_AT_type"))
-                        self._refresh_type_labels(parsed_type)
-                        if address is None or not address_is_allocated(address):
-                            # Keep the DWARF type so the symbol-table pass below can
-                            # still attach it by name (e.g. static volatile renamed by
-                            # the compiler as name.4 or _ZL...).
-                            if variable_name not in pending_types:
-                                pending_type = dict(parsed_type)
-                                pending_type.update({
+                if dwarf is not None:
+                    try:
+                        cu_list = list(dwarf.iter_CUs())
+                    except Exception as exc:  # noqa: BLE001
+                        self._diag("DWARF_INVALID", f"DWARF CU 读取失败：{exc}")
+                        cu_list = []
+                    total_dies = 0
+                    dwarf_variable_count = 0
+                    line_entry_count = 0
+                    budget_stop = False
+                    for cu_index, cu in enumerate(cu_list):
+                        if cu_index >= ELF_MAX_CUS:
+                            self._diag("CU_BUDGET", f"DWARF CU 数量超过上限 {ELF_MAX_CUS}")
+                            break
+                        if time.monotonic() > parse_deadline:
+                            self._diag("PARSE_BUDGET", "ELF/DWARF 解析超过时间预算，已提前结束")
+                            break
+                        if budget_stop:
+                            break
+                        try:
+                            top_die = cu.get_top_DIE()
+                        except Exception as exc:  # noqa: BLE001
+                            self._diag("CU_INVALID", f"跳过损坏的 CU：{exc}")
+                            continue
+                        source_attr = top_die.attributes.get("DW_AT_name")
+                        cu_source_file = (
+                            os.path.basename(self._text(source_attr.value))
+                            if source_attr else ""
+                        )
+                        cu_version = 5
+                        try:
+                            cu_version = int(cu.header.get("version", 5))
+                        except Exception:
+                            pass
+                        file_map = None
+                        line_program = None
+
+                        def ensure_cu_files():
+                            nonlocal file_map, line_program, line_entry_count
+                            if file_map is not None:
+                                return
+                            file_map = {}
+                            try:
+                                line_program = dwarf.line_program_for_CU(cu)
+                            except Exception:
+                                line_program = None
+                            if line_program is None:
+                                return
+                            try:
+                                entries = line_program.header.get("file_entry", [])
+                            except Exception:
+                                entries = []
+                            for file_index, entry in enumerate(entries, start=1):
+                                name = self._text(getattr(entry, "name", b"")).replace("\\", "/")
+                                if name:
+                                    file_map[file_index] = name
+                            try:
+                                rows = line_program.get_entries()
+                            except Exception:
+                                rows = []
+                            for row in rows:
+                                if line_entry_count >= ELF_MAX_LINE_ENTRIES:
+                                    self._diag(
+                                        "LINE_BUDGET",
+                                        f"调试行表条目超过上限 {ELF_MAX_LINE_ENTRIES}，其余已跳过",
+                                    )
+                                    break
+                                state = getattr(row, "state", None)
+                                if state is None:
+                                    continue
+                                address = getattr(state, "address", None)
+                                line_number = int(getattr(state, "line", 0) or 0)
+                                file_index = int(getattr(state, "file", 0) or 0)
+                                if address is None or not any(start <= int(address) < end for start, end in allocated_ranges):
+                                    continue
+                                file_name = file_map.get(file_index, cu_source_file)
+                                if line_number > 0:
+                                    line_entries.append((int(address), file_name, line_number))
+                                    line_entry_count += 1
+
+                        try:
+                            for die in cu.iter_DIEs():
+                                total_dies += 1
+                                if total_dies > ELF_MAX_DIES:
+                                    self._diag(
+                                        "DIE_BUDGET",
+                                        f"DWARF DIE 数量超过上限 {ELF_MAX_DIES}，其余已跳过",
+                                    )
+                                    budget_stop = True
+                                    break
+                                if total_dies % 512 == 0 and time.monotonic() > parse_deadline:
+                                    self._diag("PARSE_BUDGET", "ELF/DWARF 解析超过时间预算，已提前结束")
+                                    budget_stop = True
+                                    break
+                                if (die.tag in ("DW_TAG_structure_type", "DW_TAG_class_type")
+                                        and "DW_AT_name" in die.attributes
+                                        and not die.attributes.get("DW_AT_declaration")):
+                                    class_name = self._text(die.attributes["DW_AT_name"].value)
+                                    if class_name in rtti_wanted:
+                                        try:
+                                            parsed_class = self._parse_type(die)
+                                            self._refresh_type_labels(parsed_class)
+                                            for rtti_address in rtti_wanted[class_name]:
+                                                rtti_types[int(rtti_address)] = dict(parsed_class)
+                                        except Exception as exc:  # noqa: BLE001
+                                            self._diag("TYPE_PARSE_FAILED", f"{class_name}: {exc}")
+                                if die.tag == "DW_TAG_subprogram":
+                                    name_attr = die.attributes.get("DW_AT_name")
+                                    low_pc = die.attributes.get("DW_AT_low_pc")
+                                    if name_attr is not None and low_pc is not None:
+                                        try:
+                                            function_address = int(low_pc.value) & ~1
+                                            function_size = 0
+                                            high_pc = die.attributes.get("DW_AT_high_pc")
+                                            if high_pc is not None:
+                                                try:
+                                                    if describe_form_class(high_pc.form) == "constant":
+                                                        function_size = int(high_pc.value)
+                                                    else:
+                                                        function_size = max(
+                                                            0, int(high_pc.value) - function_address
+                                                        )
+                                                except Exception:
+                                                    function_size = 0
+                                            if function_address and any(start <= int(function_address) < end for start, end in allocated_ranges):
+                                                functions.append({
+                                                    "name": self._text(name_attr.value),
+                                                    "address": function_address,
+                                                    "size": function_size,
+                                                    "local": False,
+                                                    "object_file": cu_source_file,
+                                                })
+                                        except Exception:
+                                            pass
+                                    continue
+                                if die.tag != "DW_TAG_variable":
+                                    continue
+                                if (die.attributes.get("DW_AT_declaration")
+                                        and die.attributes["DW_AT_declaration"].value):
+                                    continue
+                                declaration = (
+                                    die.get_DIE_from_attribute("DW_AT_specification")
+                                    if "DW_AT_specification" in die.attributes else None
+                                )
+                                n = die.attributes.get("DW_AT_name") or (
+                                    declaration.attributes.get("DW_AT_name")
+                                    if declaration else None
+                                )
+                                if not n:
+                                    continue
+                                variable_name = self._text(n.value)
+                                type_die = die if "DW_AT_type" in die.attributes else declaration
+                                if type_die is None or "DW_AT_type" not in type_die.attributes:
+                                    continue
+                                if dwarf_variable_count >= ELF_MAX_DWARF_VARIABLES:
+                                    self._diag(
+                                        "VARIABLE_BUDGET",
+                                        f"DWARF 变量超过上限 {ELF_MAX_DWARF_VARIABLES}，其余已跳过",
+                                    )
+                                    budget_stop = True
+                                    break
+                                dwarf_variable_count += 1
+                                external = die.attributes.get("DW_AT_external") or (
+                                    declaration.attributes.get("DW_AT_external")
+                                    if declaration else None
+                                )
+                                is_static = not bool(external and external.value)
+                                ensure_cu_files()
+                                decl_file = die.attributes.get("DW_AT_decl_file") or (
+                                    declaration.attributes.get("DW_AT_decl_file")
+                                    if declaration else None
+                                )
+                                source_file = cu_source_file
+                                if decl_file is not None:
+                                    try:
+                                        file_index = int(decl_file.value)
+                                        # DWARF5 keeps 1-based line-table file indices
+                                        # after pyelftools header normalization; fall back
+                                        # to 0-based when needed.
+                                        source_file = file_map.get(file_index) or cu_source_file
+                                    except Exception:
+                                        pass
+                                address = variable_address(die, cu)
+                                if address is None:
+                                    address = resolve_symbol_address(variable_name, is_static)
+                                if address is None:
+                                    address = symbols.get(variable_name)
+                                try:
+                                    parsed_type = self._parse_type(
+                                        type_die.get_DIE_from_attribute("DW_AT_type")
+                                    )
+                                    self._refresh_type_labels(parsed_type)
+                                except Exception as exc:  # noqa: BLE001
+                                    self._diag("TYPE_PARSE_FAILED", f"{variable_name}: {exc}")
+                                    continue
+                                if address is None or not address_is_allocated(address):
+                                    if not has_symbol_candidate(variable_name):
+                                        # Automatic/local variables with location lists or
+                                        # register locations are not static watch roots.
+                                        continue
+                                    if variable_name not in pending_types:
+                                        pending_type = dict(parsed_type)
+                                        pending_type.update({
+                                            "is_static": is_static,
+                                            "source_file": source_file,
+                                            "original_name": variable_name,
+                                        })
+                                        pending_types[variable_name] = pending_type
+                                    continue
+                                storage_name = variable_name
+                                if variable_name in types and symbols.get(variable_name) != address:
+                                    existing_type = types[variable_name]
+                                    if not is_static and existing_type.get("is_static"):
+                                        existing_alias = unique_storage_alias(
+                                            variable_name,
+                                            existing_type.get("source_file", ""),
+                                            symbols[variable_name],
+                                        )
+                                        symbols[existing_alias] = symbols[variable_name]
+                                        types[existing_alias] = types.pop(variable_name)
+                                    else:
+                                        storage_name = unique_storage_alias(
+                                            variable_name, source_file, address
+                                        )
+                                variable_type = dict(parsed_type)
+                                variable_type.update({
                                     "is_static": is_static,
                                     "source_file": source_file,
                                     "original_name": variable_name,
                                 })
-                                pending_types[variable_name] = pending_type
+                                symbols[storage_name] = int(address)
+                                types[storage_name] = variable_type
+                        except Exception as exc:  # noqa: BLE001
+                            self._diag("CU_SKIPPED", f"跳过解析失败的 CU：{exc}")
                             continue
-                        storage_name = variable_name
-                        if variable_name in types and symbols.get(variable_name) != address:
-                            existing_type = types[variable_name]
-                            if not is_static and existing_type.get("is_static"):
-                                existing_alias = unique_storage_alias(
-                                    variable_name, existing_type.get("source_file", ""), symbols[variable_name]
-                                )
-                                symbols[existing_alias] = symbols[variable_name]
-                                types[existing_alias] = types.pop(variable_name)
-                            else:
-                                storage_name = unique_storage_alias(variable_name, source_file, address)
-                        variable_type = dict(parsed_type)
-                        variable_type.update({"is_static": is_static, "source_file": source_file, "original_name": variable_name})
-                        symbols[storage_name] = int(address)
-                        types[storage_name] = variable_type
+                    if budget_stop:
+                        self._diag("PARSE_STOPPED", "解析因预算限制提前结束，结果可能不完整")
+                    if pending_types:
+                        self._diag(
+                            "DWARF_ADDRESS_UNRESOLVED",
+                            f"{len(pending_types)} 个 DWARF 变量无法从位置表达式取得地址，已尝试符号表回退",
+                            "info",
+                        )
+            else:
+                self._diag("DWARF_MISSING", "ELF 不含 DWARF 调试信息，已退化为符号表模式", "info")
         # Now use the symbol table as the authoritative variable list,
         # like EmberProbe: attach DWARF types by address first, then by
         # normalized symbol name, and finally infer from symbol size.
@@ -2011,7 +2321,7 @@ class ElfDatabase:
                 variable_type = dict(inferred)
                 variable_type.update({
                     "is_static": bool(entry["local"]),
-                    "source_file": "",
+                    "source_file": str(entry.get("object_file", "") or "").replace("\\", "/"),
                     "original_name": base_name,
                 })
             else:
@@ -2027,7 +2337,29 @@ class ElfDatabase:
             symbols[storage_name] = address_value
             types[storage_name] = variable_type
             used_addresses.add(address_value)
-        if not symbols: raise RuntimeError("ELF 中没有可用的全局数据符号")
+        if not symbols:
+            detail = "；".join(
+                f"{item['code']}: {item['message']}"
+                for item in self.diagnostics[:3]
+            )
+            raise RuntimeError(
+                "ELF 中没有可用的全局数据符号"
+                + (f"（{detail}）" if detail else "")
+            )
+        # Deduplicate functions by (address, name), keep symbol-table order.
+        unique_functions = {}
+        for function in functions:
+            key = (int(function.get("address", 0) or 0), str(function.get("name", "")))
+            if key not in unique_functions:
+                unique_functions[key] = function
+        self.functions = sorted(
+            unique_functions.values(), key=lambda item: (item["address"], item["name"])
+        )
+        # Deduplicate line entries at the same address (keep the last row).
+        line_map = {}
+        for entry in line_entries:
+            line_map[int(entry[0])] = (int(entry[0]), str(entry[1]), int(entry[2]))
+        self.line_entries = sorted(line_map.values(), key=lambda item: item[0])
         self.path, self.symbols, self.types = os.path.abspath(path), symbols, types
         self.allocated_ranges = sorted(allocated_ranges)
         self.readable_ranges = list(self.allocated_ranges)

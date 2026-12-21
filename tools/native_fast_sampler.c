@@ -94,6 +94,7 @@ typedef struct {
 } JLinkDll;
 
 static JLinkDll g_jlink;
+static char g_temp_dll_path[1024] = "";
 
 /* Never let the SEGGER DLL pop modal error dialogs in the background child. */
 static void jlink_log_callback(const char *message)
@@ -139,14 +140,51 @@ static void close_library(void)
         }
         FreeLibrary(g_jlink.module);
     }
+    if (g_temp_dll_path[0] != '\0') {
+        DeleteFileA(g_temp_dll_path);
+        g_temp_dll_path[0] = '\0';
+    }
     memset(&g_jlink, 0, sizeof(g_jlink));
 }
 
 static int load_library(const char *dll_path)
 {
-    HMODULE module = LoadLibraryA(dll_path);
+    char temp_dir[1024];
+    char temp_name[1024];
+    DWORD temp_len;
+    HMODULE module;
+    int copied = 0;
+    int attempt;
+    temp_dir[0] = '\0';
+    temp_name[0] = '\0';
+    /* Multi-session isolation: SEGGER/pylink loads a private DLL copy so two
+       processes do not share global J-Link DLL connection state. */
+    temp_len = GetTempPathA((DWORD)sizeof(temp_dir), temp_dir);
+    if (temp_len > 0 && temp_len < sizeof(temp_dir)) {
+        DWORD pid = GetCurrentProcessId();
+        DWORD tick = GetTickCount();
+        for (attempt = 0; attempt < 100; ++attempt) {
+            snprintf(temp_name, sizeof(temp_name), "%smcu_jlink_%lu_%lu_%d.dll",
+                     temp_dir, (unsigned long)pid, (unsigned long)tick, attempt);
+            if (CopyFileA(dll_path, temp_name, TRUE)) {
+                copied = 1;
+                break;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) {
+                break;
+            }
+        }
+    }
+    if (!copied) {
+        fprintf(stderr, "fast_sampler: cannot create private J-Link DLL copy\n");
+        return 0;
+    }
+    snprintf(g_temp_dll_path, sizeof(g_temp_dll_path), "%s", temp_name);
+    module = LoadLibraryA(g_temp_dll_path);
     if (module == NULL) {
-        fprintf(stderr, "fast_sampler: cannot load J-Link DLL: %s\n", dll_path);
+        fprintf(stderr, "fast_sampler: cannot load private J-Link DLL: %s\n", g_temp_dll_path);
+        DeleteFileA(g_temp_dll_path);
+        g_temp_dll_path[0] = '\0';
         return 0;
     }
     g_jlink.module = module;

@@ -22,6 +22,7 @@ V2.5.9 修复 CSV 导出在历史数据库异常时直接报英文错误的问�
   - 关闭重试上限 8→4，采样等待 300→120 ms、历史写入等待 500→150 ms；关闭前 `PRAGMA busy_timeout=250 ms`，避免数据库锁让关闭界面未响应；无响应 worker 关闭后约 0.5 s 内退出。
   - 实机无响应探针需物理重新插拔 J-Link USB 或重新上电恢复；软件侧不再弹模态超时框。
 - **默认恢复 Python 采样进程（稳定性优先）**：实测原生 C 子进程与主进程并发打开 J-Link 时，在部分驱动/探针上会 destabilize 主连接造成开局反复重连；现已将默认路径切回 Python `fast_sampler.py`（仍保留独立进程、严格波形优先、表格空闲读取、1.2 s 看门狗、立即关闭回收、静默 J-Link 回调）。原生 C `runtime/fast_sampler.exe` 改为可选，需设置 `MCU_STUDIO_NATIVE_SAMPLER=1` 才启用。若探针此前已因驱动超时卡死，请重新插拔 J-Link USB 一次。
+- **原生 C 子进程改用私有 J-Link DLL 副本（稳定性与 Python 一致，保留 C 速度）**：比对 `pylink.library.Library.load()` 发现其通过临时 DLL 副本隔离多进程 J-Link DLL 全局状态；C 子进程此前直接加载原始 `JLink_x64.dll` 与主进程冲突导致重连/探针超时。现在 C 启动时复制私有 DLL（`mcu_jlink_*.dll`）加载并在退出时删除，父进程给每个子进程独立临时目录并在结束/强杀后整体清理；Python 回退路径同样隔离。默认启用原生 C，`MCU_STUDIO_NATIVE_SAMPLER=0` 可强制 Python。实机完整应用复测：6,616 点/2.2 s，约 3,007 Hz，p50≈0.313 ms，p99≈0.586 ms，水平在线无重连，关闭约 289 ms，无残留进程/临时 DLL。
 - 继承 V2.5.8 的 C++/STL 运行期展开、RTTI 动态类型、ELF/AXF 符号提取增强、烧录提速/降速回退、5 Hz 表格刷新、异步 CSV 导出、界面布局与右键菜单修复等全部改进。
 
 ## 兼容性

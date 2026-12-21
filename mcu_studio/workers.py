@@ -16,6 +16,7 @@ import heapq
 import json
 import pickle
 import struct
+import shutil
 import sys
 import threading
 import time
@@ -2617,11 +2618,10 @@ class HighSpeedSamplingWorker(QThread):
 
     @staticmethod
     def _native_fast_sampler_path():
-        # Default to the more compatible Python sampler child.  The native C
-        # child remains available as an explicit opt-in for experiments, but
-        # opening a second J-Link DLL session from it can break the parent
-        # connection on some probes/drivers, causing startup reconnect loops.
-        if os.environ.get("MCU_STUDIO_NATIVE_SAMPLER", "").strip() != "1":
+        # Native C child loads its own temporary DLL copy (same as pylink),
+        # isolating its J-Link session from the parent.  Set the environment
+        # variable to 0 to force the Python child for diagnostics.
+        if os.environ.get("MCU_STUDIO_NATIVE_SAMPLER", "").strip() == "0":
             return None
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         candidates = []
@@ -2683,6 +2683,7 @@ class HighSpeedSamplingWorker(QThread):
         connection = None
         process = None
         stderr_file = None
+        child_temp_dir = ""
         table_path = ""
         started = False
         stderr_text = ""
@@ -2749,8 +2750,13 @@ class HighSpeedSamplingWorker(QThread):
                 }
                 command = [sys.executable, "-m", "mcu_studio.fast_sampler"]
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            child_temp_dir = tempfile.mkdtemp(prefix="mcu_sampler_")
             env = os.environ.copy()
             env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+            # Keep every child-created temporary DLL copy inside a private
+            # directory that we delete even when the child must be killed.
+            for temp_key in ("TEMP", "TMP", "TMPDIR"):
+                env[temp_key] = child_temp_dir
             creationflags = 0x08000000 if os.name == "nt" else 0
             try:
                 stderr_file = tempfile.TemporaryFile()
@@ -2979,6 +2985,11 @@ class HighSpeedSamplingWorker(QThread):
                         pass
                 try:
                     process.wait(timeout=0.5)
+                except Exception:
+                    pass
+            if child_temp_dir:
+                try:
+                    shutil.rmtree(child_temp_dir, ignore_errors=True)
                 except Exception:
                     pass
 

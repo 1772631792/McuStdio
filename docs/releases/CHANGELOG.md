@@ -18,6 +18,7 @@
 - 高采样率绘图校验：`_plot_envelope` 按 2 的幂时间列保留首/最小/最大/最后值，测试 30,000 点含 2 ms 尖峰信号，输出时间单调、全局 min/max 与原始一致且尖峰列保留；高采样率波形显示不会漏峰。
 - **修复长时间卡住/关闭卡死**：高速采样子进程增加 1.2 s 无数据看门狗，子进程卡死时立即终止并报告链路丢失/停止采样；`stop()`/标题栏强制关闭/`atexit` 统一立即 kill 子进程与关闭 socket，避免遗留 `fast_sampler.exe` 占用 J-Link；子进程 stderr 改为临时文件避免管道写满阻塞，Python 子进程静默 J-Link 回调；关闭流程工作线程等待缩短（采样 120 ms、历史 150 ms），重试上限由 8 降为 4，关闭前 SQLite `busy_timeout=250 ms` 防止 DB 锁让 GUI 卡死；J-Link 通信超时只记 stderr 不再弹模态框；新增“翻转卡死 worker”关闭测试约 454 ms 完成并正常发出 `session_closed`。
 - **恢复 Python 采样子进程为默认，修复开局反复重连**：原生 C 子进程与父进程同时开启 J-Link DLL 会话时，部分探针/驱动下会破坏父连接导致启动/重连循环；现默认使用稳定的 Python `fast_sampler.py` 子进程（保留高精度时间戳、严格波形优先、表格在子进程、GC 禁用/High 优先级、看门狗/关闭回收/静默回调）。原生 C `runtime/fast_sampler.exe` 仅在显式设置环境变量 `MCU_STUDIO_NATIVE_SAMPLER=1` 时启用，作为可选实验路径；仍保留在打包中。
+- **原生 C 采样子进程稳定性修复（等同 Python）**：根因是 Python `pylink.library.Library` 会加载一份私有临时 DLL 副本隔离多进程 J-Link 全局状态，而 C 进程直接 `LoadLibraryA` 原始 `JLink_x64.dll` 与主进程冲突。现 `tools/native_fast_sampler.c` 启动时复制原 DLL 到 `%TEMP%\mcu_jlink_<pid>_<tick>_<n>.dll` 再 `LoadLibraryA`，正常退出 `FreeLibrary` 后删除；父进程为每个子进程设置独立 `TEMP/TMP/TMPDIR` 私有目录（`mcu_sampler_*`），子进程被 kill 时 `rmtree` 清理临时 DLL；Python 回退同样受益。默认重新启用原生 C 路径（`MCU_STUDIO_NATIVE_SAMPLER=0` 可强制 Python），保留看门狗/立即回收/静默回调/严格波形优先。实机全应用复测：2.2 s 6,616 点约 3,007 Hz、p50≈0.313 ms、p99≈0.586 ms、链路保持“调试在线”，关闭 289 ms 正常，无残留子进程。
 - 文档与测试：更新测试报告与说明，版本升至 2.5.9；数据库结构未变化，V2.5.8 及更早版本配置可直接使用。
 
 ## [2.5.8] - 2026-12-18

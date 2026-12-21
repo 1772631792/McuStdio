@@ -2748,7 +2748,10 @@ class HighSpeedSamplingWorker(QThread):
                     "channels": channel_specs,
                     "blocks": block_specs,
                 }
-                command = [sys.executable, "-m", "mcu_studio.fast_sampler"]
+                if getattr(sys, "frozen", False):
+                    command = [sys.executable, "--fast-sampler"]
+                else:
+                    command = [sys.executable, "-m", "mcu_studio.fast_sampler"]
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             child_temp_dir = tempfile.mkdtemp(prefix="mcu_sampler_")
             env = os.environ.copy()

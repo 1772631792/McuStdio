@@ -557,17 +557,36 @@ class _WindowWorkspaceMixin:
             self, "_csv_export_worker", None
         ) is not None:
             return
-        # Copy paired memory samples under the existing lock; SQLite queries
-        # and CSV building/writing happen in background workers.
+        # Copy paired memory samples under the existing lock.  Chunk the copy
+        # and yield the GIL between chunks so an export while sampling does not
+        # stall the sampler for a full Python GIL slice at the end of the file
+        # (especially if the compatibility in-process sampler is active).
         with QMutexLocker(self.buffer_mutex):
-            memory_snapshots = [
-                (
-                    next((plot_idx for plot_idx, paths in enumerate(self.plot_active_paths) if path in paths), 0),
+            memory_snapshots = []
+            for i, path in enumerate(self.ch_paths):
+                if not path:
+                    continue
+                stamps = self.ch_time_stamps[i]
+                values = self.ch_buffers[i]
+                count = min(len(stamps), len(values))
+                pairs = []
+                chunk_size = 2048
+                for start in range(0, count, chunk_size):
+                    pairs.extend(zip(
+                        stamps[start:start + chunk_size],
+                        values[start:start + chunk_size],
+                    ))
+                    if start + chunk_size < count:
+                        time.sleep(0)
+                memory_snapshots.append((
+                    next(
+                        (plot_idx for plot_idx, paths in enumerate(self.plot_active_paths)
+                         if path in paths),
+                        0,
+                    ),
                     path,
-                    list(zip(self.ch_time_stamps[i], self.ch_buffers[i])),
-                )
-                for i, path in enumerate(self.ch_paths) if path
-            ]
+                    pairs,
+                ))
         if not memory_snapshots:
             QMessageBox.information(self, "导出 CSV", "请先将变量绑定到监视通道并开始采样。")
             return

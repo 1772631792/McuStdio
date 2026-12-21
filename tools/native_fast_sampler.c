@@ -61,6 +61,7 @@ typedef struct {
     uint32_t id;
     uint32_t address;
     uint32_t size;
+    uint8_t done;
 } TableRequest;
 
 typedef struct {
@@ -337,6 +338,7 @@ static int parse_table_file(const char *path, TableRequest *requests, uint32_t *
                 requests[count].id = id;
                 requests[count].address = address;
                 requests[count].size = size;
+                requests[count].done = 0;
                 ++count;
             }
         } else {
@@ -650,8 +652,27 @@ int main(void)
                     uint32_t count = table_request_count;
                     double interval = table_interval;
                     if (parse_table_file(table_path, table_requests, &count, &interval)) {
-                        if (count != table_request_count ||
-                            (count > 0 && memcmp(table_requests, active_requests, count * sizeof(TableRequest)) != 0)) {
+                        uint32_t ni;
+                        int changed = (count != table_request_count);
+                        for (ni = 0; ni < count; ++ni) {
+                            uint32_t oi;
+                            uint8_t done = 0;
+                            for (oi = 0; oi < table_request_count; ++oi) {
+                                if (active_requests[oi].address == table_requests[ni].address &&
+                                    active_requests[oi].size == table_requests[ni].size) {
+                                    done = active_requests[oi].done;
+                                    break;
+                                }
+                            }
+                            table_requests[ni].done = done;
+                            if (!changed && ni < table_request_count &&
+                                (active_requests[ni].id != table_requests[ni].id ||
+                                 active_requests[ni].address != table_requests[ni].address ||
+                                 active_requests[ni].size != table_requests[ni].size)) {
+                                changed = 1;
+                            }
+                        }
+                        if (changed) {
                             memcpy(active_requests, table_requests, count * sizeof(TableRequest));
                             table_request_count = count;
                             table_cursor = 0;
@@ -685,6 +706,7 @@ int main(void)
                     table_results[result_count].size = request->size;
                     memcpy(table_results[result_count].data,
                            table_scratch + result_count * TABLE_DATA_MAX, request->size);
+                    request->done = 1;
                     ++result_count;
                     total_bytes += request->size;
                     ++table_cursor;
@@ -693,7 +715,46 @@ int main(void)
                     }
                     slack = (target_interval > 0.0) ? (next_deadline - perf_now()) : 0.0;
                 }
-                if (result_count > 0) {
+                if (result_count == 0 && table_request_count > 0) {
+                    /* Startup / newly visible rows always get their first value
+                       even when waveform polling is saturated.  Afterwards
+                       saturated mode waits for slack (strict waveform first). */
+                    uint32_t forced = 0;
+                    uint32_t scanned = 0;
+                    uint32_t base = table_cursor % table_request_count;
+                    uint32_t cursor = base;
+                    uint32_t total_bytes = 0;
+                    while (forced < 8 && total_bytes < 1024 && scanned < table_request_count) {
+                        TableRequest *request = &active_requests[cursor % table_request_count];
+                        int read_result;
+                        ++cursor;
+                        ++scanned;
+                        if (request->done) {
+                            continue;
+                        }
+                        if (request->size > 8) {
+                            continue;
+                        }
+                        read_result = g_jlink.read_mem(request->address, request->size,
+                                                      table_scratch + forced * TABLE_DATA_MAX);
+                        if (read_result != 0 && read_result != (int)request->size) {
+                            forced = 0;
+                            break;
+                        }
+                        table_results[forced].id = request->id;
+                        table_results[forced].size = request->size;
+                        memcpy(table_results[forced].data,
+                               table_scratch + forced * TABLE_DATA_MAX, request->size);
+                        request->done = 1;
+                        ++forced;
+                        total_bytes += request->size;
+                    }
+                    result_count = forced;
+                    if (forced > 0) {
+                        table_cursor = cursor % table_request_count;
+                    }
+                }
+                if (table_request_count > 0) {
                     next_table_due = perf_now() + table_interval;
                 }
             }

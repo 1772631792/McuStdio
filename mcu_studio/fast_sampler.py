@@ -140,6 +140,7 @@ def main():
         return buffer.raw[:int(size)]
 
     table_requests = []
+    table_done = {}
     table_interval = 0.2
     table_cursor = 0
     table_file_stamp = None
@@ -199,6 +200,11 @@ def main():
                                         requests.append([int(parts[0]), int(parts[1]), int(parts[2])])
                                     except ValueError:
                                         pass
+                            valid_keys = {(int(item[1]), int(item[2])) for item in requests}
+                            table_done = {
+                                key: value for key, value in table_done.items()
+                                if key in valid_keys
+                            }
                             table_requests = requests
                             table_interval = interval
                             table_cursor = 0
@@ -224,19 +230,41 @@ def main():
                         reads = []
                         break
                     reads.append((key, data))
+                    table_done[(int(address), int(size))] = True
                     total_bytes += int(size)
                     cursor += 1
                     if target_interval > 0:
                         slack = next_deadline - time.perf_counter()
                     if cursor - base_cursor >= len(table_requests):
                         break
-                # Strict waveform-first mode: when the requested sampling rate
-                # saturates the probe there is no slack, so table reads wait
-                # until a later cycle has idle time instead of stalling a
-                # waveform sample.
+                if not reads:
+                    # Startup / newly visible table rows always get their first
+                    # value even when waveform polling is saturated.  Once a
+                    # field has a value, saturated mode keeps strict waveform
+                    # priority and refreshes tables only during slack.
+                    cursor = base_cursor
+                    scanned = 0
+                    while (len(reads) < 8 and total_bytes < 1024
+                           and scanned < len(table_requests)):
+                        key, address, size = table_requests[cursor % len(table_requests)]
+                        cursor += 1
+                        scanned += 1
+                        if table_done.get((int(address), int(size))):
+                            continue
+                        if int(size) > 8:
+                            continue
+                        try:
+                            data = read_table_bytes(address, size)
+                        except Exception:
+                            reads = []
+                            break
+                        reads.append((key, data))
+                        table_done[(int(address), int(size))] = True
+                        total_bytes += int(size)
+                if table_requests:
+                    next_table_due = time.perf_counter() + table_interval
                 if reads:
                     table_cursor = cursor % len(table_requests)
-                    next_table_due = time.perf_counter() + table_interval
                     table_payload = reads
             if (len(batch) >= 512 or cycle_start - last_send >= packet_interval
                     or rate_value is not None or table_payload):

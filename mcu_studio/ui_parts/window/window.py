@@ -97,7 +97,10 @@ def run_application() -> int:
         window = MCUStudioWindow(dialog.config, db)
         active["window"] = window
         window.session_closed.connect(workspace_closed)
-        window.show()
+        if getattr(window, "_start_maximized", False):
+            window.showMaximized()
+        else:
+            window.show()
 
     QTimer.singleShot(0, show_configuration)
     return app.exec()

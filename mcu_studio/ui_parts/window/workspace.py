@@ -109,7 +109,11 @@ class _WindowWorkspaceMixin:
             "wave_hz_index": self.wave_hz_combo.currentIndex(),
             "custom_hz": self.custom_hz_edit.text().strip(),
             "current_debug_tab": self.tab_widget.currentIndex(),
-            "window_size": [self.width(), self.height()],
+            "window_size": [
+                (self.normalGeometry() if self.isMaximized() else self).width(),
+                (self.normalGeometry() if self.isMaximized() else self).height(),
+            ],
+            "window_maximized": bool(self.isMaximized()),
         }
         self.db.save_config(
             self.WORKSPACE_STATE_KEY,
@@ -151,10 +155,15 @@ class _WindowWorkspaceMixin:
             self.tab_widget.blockSignals(False)
 
         window_size = state.get("window_size")
-        if isinstance(window_size, list) and len(window_size) == 2:
+        if not getattr(self, "_start_maximized", False) and isinstance(window_size, list) and len(window_size) == 2:
             try:
                 width, height = int(window_size[0]), int(window_size[1])
                 if width >= 900 and height >= 600:
+                    screen = self.screen()
+                    if screen is not None:
+                        avail = screen.availableGeometry()
+                        width = min(width, max(960, avail.width() - 60))
+                        height = min(height, max(620, avail.height() - 60))
                     self.resize(width, height)
             except (TypeError, ValueError):
                 pass
@@ -162,9 +171,27 @@ class _WindowWorkspaceMixin:
         main_sizes = self._valid_splitter_sizes(state.get("main_splitter"), 2)
         plot_sizes = self._valid_splitter_sizes(state.get("plot_splitter"), 3)
         if main_sizes:
-            self.main_splitter.setSizes(main_sizes)
+            total_width = max(720, (self.width() - 12) if self.width() > 200 else 1440)
+            positive_sum = sum(main_sizes)
+            if positive_sum > 0:
+                scaled = [
+                    max(1, int(round(size * total_width / positive_sum)))
+                    for size in main_sizes
+                ]
+                if len(scaled) >= 2:
+                    scaled[0] = min(max(260, scaled[0]), max(260, total_width - 360))
+                    scaled[1] = max(200, total_width - scaled[0])
+                self.main_splitter.setSizes(scaled)
         if plot_sizes:
-            self.plot_splitter.setSizes(plot_sizes)
+            vertical = self.plot_splitter.orientation() == Qt.Orientation.Vertical
+            total = max(360, (self.height() if vertical else self.width()) - 12)
+            positive_sum = sum(plot_sizes)
+            if positive_sum > 0:
+                scaled = [
+                    0 if size <= 0 else max(1, int(round(size * total / positive_sum)))
+                    for size in plot_sizes
+                ]
+                self.plot_splitter.setSizes(scaled)
 
         db_rows = {row[0]: row for row in self.db.get_all_vars()}
         restored_paths = state.get("plot_paths", [[], [], []])

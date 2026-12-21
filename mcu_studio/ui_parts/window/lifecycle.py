@@ -231,6 +231,7 @@ class _WindowLifecycleMixin:
         self.initial_workspace_loaded = False
 
         self.init_ui()
+        self._prepare_startup_window_geometry()
         self.variable_write_worker = VariableWriteWorker(
             self.config, self.jlink_native_instance, self.jlink_lock, self,
             openocd_arbiter=self.openocd_arbiter,
@@ -414,6 +415,51 @@ class _WindowLifecycleMixin:
             event.accept()
             return True
         return super().eventFilter(watched, event)
+
+    def _prepare_startup_window_geometry(self):
+        """Apply saved geometry before first show; maximize on large-screen layouts."""
+        self._start_maximized = False
+        try:
+            state = json.loads(self.db.get_config(self.WORKSPACE_STATE_KEY, "{}"))
+        except (TypeError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        screen = None
+        try:
+            app = QApplication.instance()
+            screen = self.screen() or (app.primaryScreen() if app else None)
+        except Exception:
+            screen = None
+        avail = screen.availableGeometry() if screen is not None else None
+        saved_size = state.get("window_size")
+        saved_width = saved_height = 0
+        if isinstance(saved_size, list) and len(saved_size) == 2:
+            try:
+                saved_width, saved_height = int(saved_size[0]), int(saved_size[1])
+            except (TypeError, ValueError):
+                saved_width = saved_height = 0
+        should_maximize = bool(state.get("window_maximized"))
+        if not should_maximize and avail is not None and saved_width > 0 and saved_height > 0:
+            should_maximize = (
+                saved_width >= int(avail.width() * 0.88)
+                and saved_height >= int(avail.height() * 0.82)
+            )
+        if should_maximize:
+            self._start_maximized = True
+            if avail is not None:
+                self.resize(min(1450, avail.width()), min(850, avail.height()))
+            return
+        if saved_width > 0 and saved_height > 0:
+            width, height = saved_width, saved_height
+            if avail is not None:
+                width = min(width, max(960, avail.width() - 80))
+                height = min(height, max(620, avail.height() - 80))
+            self.resize(width, height)
+            if avail is not None:
+                x = avail.x() + (avail.width() - width) // 2
+                y = avail.y() + max(24, int(avail.height() * 0.05))
+                self.move(x, min(y, avail.y() + avail.height() - height - 24))
 
     def init_ui(self):
         main_widget = QWidget()

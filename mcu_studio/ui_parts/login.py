@@ -71,6 +71,33 @@ class LoginConfigDialog(QDialog):
         self.detect_timer = QTimer(self)
         self.detect_timer.timeout.connect(self.static_env_check)
         self.detect_timer.start(1000)
+        self._initial_placement_done = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._initial_placement_done:
+            return
+        self._initial_placement_done = True
+        try:
+            app = QApplication.instance()
+            screen = self.screen() or (app.primaryScreen() if app else None)
+            if screen is None:
+                return
+            avail = screen.availableGeometry()
+            width = min(900, max(760, int(avail.width() * 0.48)))
+            height = min(680, max(580, int(avail.height() * 0.66)))
+            width = min(width, max(640, avail.width() - 24))
+            height = min(height, max(520, avail.height() - 24))
+            self.resize(width, height)
+            x = avail.x() + (avail.width() - width) // 2
+            top_offset = max(16, int(avail.height() * 0.06))
+            y = avail.y() + top_offset
+            max_y = avail.y() + avail.height() - height - 24
+            if max_y >= avail.y():
+                y = min(y, max_y)
+            self.move(x, max(avail.y(), y))
+        except Exception:
+            pass
 
     def init_ui(self):
         layout = QVBoxLayout()

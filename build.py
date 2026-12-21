@@ -45,6 +45,7 @@ REQUIRED_SOURCE_FILES = (
     PROJECT_ROOT / "mcp" / "bridge_client.py",
     PROJECT_ROOT / "mcp" / "configs.py",
     PROJECT_ROOT / "mcp" / "cli.py",
+    PROJECT_ROOT / "runtime" / "fast_sampler.exe",
     SPEC_FILE,
     ICON_PNG,
     ICON_FILE,

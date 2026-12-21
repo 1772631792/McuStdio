@@ -60,6 +60,9 @@ def main() -> int:
 
     bundled_openocd = release_dir / "runtime" / "OpenOCD"
     shutil.copytree(OPENOCD_SOURCE, bundled_openocd, dirs_exist_ok=True)
+    native_sampler = build.PROJECT_ROOT / "runtime" / "fast_sampler.exe"
+    if native_sampler.is_file():
+        shutil.copy2(native_sampler, release_dir / "runtime" / "fast_sampler.exe")
     (release_dir / "data").mkdir(exist_ok=True)
     (release_dir / PORTABLE_MARKER).write_text(
         "MCU Studio portable data directory marker.\n",

@@ -27,7 +27,7 @@ a = Analysis(
     [entry_script],
     pathex=[project_root],
     binaries=[],
-    datas=[(icon_png, 'assets')],
+    datas=[(icon_png, 'assets'), (str(project_root / 'runtime' / 'fast_sampler.exe'), 'runtime')],
     hiddenimports=[
         'pylink', 'elftools', 'mcu_studio.ai_bridge', 'mcu_studio.fast_sampler',
         'mcp', 'mcp.server', 'mcp.tools', 'mcp.bridge_client', 'mcp.configs', 'mcp.cli',

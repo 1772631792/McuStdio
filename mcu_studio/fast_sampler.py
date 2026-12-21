@@ -175,9 +175,26 @@ def main():
                         with open(table_path, "rb") as handle:
                             raw = handle.read()
                         if raw:
-                            payload_cfg = json.loads(raw.decode("utf-8"))
-                            table_requests = list(payload_cfg.get("requests", []))
-                            table_interval = max(0.02, float(payload_cfg.get("interval", 0.2)))
+                            requests = []
+                            interval = table_interval
+                            for text_line in raw.decode("utf-8", errors="replace").splitlines():
+                                text_line = text_line.strip()
+                                if not text_line:
+                                    continue
+                                if text_line.startswith("interval "):
+                                    try:
+                                        interval = max(0.02, float(text_line.split(None, 1)[1]))
+                                    except ValueError:
+                                        pass
+                                    continue
+                                parts = text_line.split()
+                                if len(parts) == 3:
+                                    try:
+                                        requests.append([int(parts[0]), int(parts[1]), int(parts[2])])
+                                    except ValueError:
+                                        pass
+                            table_requests = requests
+                            table_interval = interval
                             table_cursor = 0
                             table_file_stamp = stamp
                 except (OSError, ValueError, TypeError):

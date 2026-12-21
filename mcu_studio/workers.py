@@ -2599,8 +2599,24 @@ class HighSpeedSamplingWorker(QThread):
             except Exception:
                 pass
 
+    @staticmethod
+    def _native_fast_sampler_path():
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        candidates = []
+        if getattr(sys, "frozen", False):
+            base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+            candidates.append(os.path.join(base, "runtime", "fast_sampler.exe"))
+            candidates.append(
+                os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "runtime", "fast_sampler.exe")
+            )
+        candidates.append(os.path.join(root, "runtime", "fast_sampler.exe"))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
     def _run_jlink_subprocess_loop(self, link, parsed_channels):
-        """Run fast polling in a separate OS process to avoid GUI GIL jitter."""
+        """Run fast polling in a separate OS process (native C helper if present)."""
         if not self._jlink_can_spawn_sampler(link):
             return False
         plan_channels = [
@@ -2647,6 +2663,8 @@ class HighSpeedSamplingWorker(QThread):
         table_path = ""
         started = False
         stderr_text = ""
+        native_exe = self._native_fast_sampler_path()
+        native_mode = bool(native_exe)
         try:
             try:
                 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2657,26 +2675,54 @@ class HighSpeedSamplingWorker(QThread):
             except Exception:
                 return False
             port = int(listener.getsockname()[1])
-            fd, table_path = tempfile.mkstemp(prefix="mcu_hs_table_", suffix=".json")
+            fd, table_path = tempfile.mkstemp(prefix="mcu_hs_table_", suffix=".txt")
             os.close(fd)
-            payload = {
-                "port": port,
-                "table_path": table_path,
-                "jlink_dll_dir": str(getattr(self.config, "jlink_dll_dir", "")),
-                "connect_device": str(
-                    getattr(self.config, "jlink_connect_device", "")
-                    or getattr(self.config, "jlink_device", "")
-                ),
-                "speed_khz": int(jlink_connect_speed_khz(self.config)),
-                "target_interval": float(self._target_interval or 0.0),
-                "channels": channel_specs,
-                "blocks": block_specs,
-            }
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if getattr(sys, "frozen", False):
-                command = [sys.executable, "--fast-sampler"]
+            speed_khz = int(jlink_connect_speed_khz(self.config))
+            device = str(
+                getattr(self.config, "jlink_connect_device", "")
+                or getattr(self.config, "jlink_device", "")
+            )
+            if native_mode:
+                dll_path = jlink_dll_path(getattr(self.config, "jlink_dll_dir", ""))
+                config_lines = [
+                    f"port={port}",
+                    f"dll={dll_path}",
+                    f"device={device}",
+                    f"speed={speed_khz}",
+                    f"interval={float(self._target_interval or 0.0):.9f}",
+                    f"table_path={table_path}",
+                    f"nch={len(channel_specs)}",
+                ]
+                for spec in channel_specs:
+                    config_lines.append(
+                        "ch={ch_idx},{addr},{width},{is_float},{is_signed},{bit_size},{bit_shift}".format(
+                            ch_idx=spec["ch_idx"], addr=spec["addr"], width=spec["width"],
+                            is_float=int(spec["is_float"]), is_signed=int(spec["is_signed"]),
+                            bit_size=spec["bit_size"], bit_shift=spec["bit_shift"],
+                        )
+                    )
+                config_lines.append(f"nblocks={len(block_specs)}")
+                for block in block_specs:
+                    config_lines.append(
+                        f"block={block['start']},{block['size']},{len(block['members'])}"
+                    )
+                    for member in block["members"]:
+                        config_lines.append(f"member={member['offset']},{member['index']}")
+                command = [native_exe]
             else:
+                config_lines = []
+                payload = {
+                    "port": port,
+                    "table_path": table_path,
+                    "jlink_dll_dir": str(getattr(self.config, "jlink_dll_dir", "")),
+                    "connect_device": device,
+                    "speed_khz": speed_khz,
+                    "target_interval": float(self._target_interval or 0.0),
+                    "channels": channel_specs,
+                    "blocks": block_specs,
+                }
                 command = [sys.executable, "-m", "mcu_studio.fast_sampler"]
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             env = os.environ.copy()
             env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
             creationflags = 0x08000000 if os.name == "nt" else 0
@@ -2690,7 +2736,10 @@ class HighSpeedSamplingWorker(QThread):
                     env=env,
                     creationflags=creationflags,
                 )
-                process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                if native_mode:
+                    process.stdin.write(("\n".join(config_lines) + "\n\n").encode("utf-8"))
+                else:
+                    process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
                 process.stdin.flush()
                 connection, _addr = listener.accept()
                 try:
@@ -2717,7 +2766,13 @@ class HighSpeedSamplingWorker(QThread):
                 "next_layout_check": time.perf_counter() + 0.1,
                 "next_layout_due": time.perf_counter() + 0.4,
             }
+            table_keys_by_id = {}
             last_table_version = -1
+            channel_order = [int(ch["ch_idx"]) for ch in parsed_channels]
+            channel_count = len(channel_order)
+            frame_capacity = (
+                4 + 8 + 4 + 4 + 512 * (8 + channel_count * 8) + 4 + 512 * 24
+            )
 
             def publish_table():
                 nonlocal last_table_version
@@ -2725,18 +2780,15 @@ class HighSpeedSamplingWorker(QThread):
                 if version == last_table_version:
                     return
                 last_table_version = version
-                entries = []
-                for key, address, size in requests:
-                    if isinstance(key, tuple):
-                        key = list(key)
-                    entries.append([key, int(address), int(size)])
+                table_keys_by_id.clear()
+                lines = [f"interval {float(interval):.6f}"]
+                for request_id, (key, address, size) in enumerate(requests, start=1):
+                    table_keys_by_id[request_id] = key
+                    lines.append(f"{request_id} {int(address)} {int(size)}")
                 try:
                     temp_path = table_path + ".tmp"
                     with open(temp_path, "w", encoding="utf-8") as handle:
-                        json.dump(
-                            {"requests": entries, "interval": float(interval)},
-                            handle, separators=(",", ":"),
-                        )
+                        handle.write("\n".join(lines) + "\n")
                     os.replace(temp_path, table_path)
                 except OSError:
                     pass
@@ -2773,14 +2825,47 @@ class HighSpeedSamplingWorker(QThread):
                 raw = recv_exact(frame_length)
                 if raw is None:
                     break
-                batch, measured_rate, table_payload = pickle.loads(raw)
+                if native_mode:
+                    if len(raw) < 20:
+                        raise RuntimeError("native fast sampler frame too short")
+                    magic, rate_value, sample_count, frame_channels = struct.unpack_from(
+                        "<IdII", raw, 0
+                    )
+                    if magic != 0x46534D50 or frame_channels != channel_count:
+                        raise RuntimeError("native fast sampler frame header mismatch")
+                    offset = 20
+                    batch = []
+                    for _sample in range(sample_count):
+                        stamp, = struct.unpack_from("<d", raw, offset)
+                        offset += 8
+                        decoded = struct.unpack_from(f"<{channel_count}d", raw, offset)
+                        offset += 8 * channel_count
+                        batch.append((
+                            stamp,
+                            {channel_order[index]: decoded[index] for index in range(channel_count)},
+                        ))
+                    table_count, = struct.unpack_from("<I", raw, offset)
+                    offset += 4
+                    table_payload = []
+                    for _table in range(table_count):
+                        table_id, data_length = struct.unpack_from("<II", raw, offset)
+                        offset += 8
+                        table_payload.append((table_id, raw[offset:offset + data_length]))
+                        offset += data_length
+                    measured_rate = float(rate_value) if rate_value > 0 else None
+                else:
+                    batch, measured_rate, table_payload = pickle.loads(raw)
                 started = True
                 if table_payload:
                     table_results = {}
-                    for key, data in table_payload:
-                        table_key = tuple(key) if isinstance(key, list) else key
-                        table_results[table_key] = data
-                    self.table_signal.emit(table_results, set(table_results.keys()))
+                    for table_id, data in table_payload:
+                        table_key = table_id
+                        if isinstance(table_id, int):
+                            table_key = table_keys_by_id.get(table_id)
+                        if table_key is not None:
+                            table_results[table_key] = data
+                    if table_results:
+                        self.table_signal.emit(table_results, set(table_results.keys()))
                 if measured_rate is not None:
                     actual_hz = float(measured_rate)
                     target_hz = (1.0 / self._target_interval

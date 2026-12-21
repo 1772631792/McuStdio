@@ -915,22 +915,34 @@ fn run() -> Result<(), String> {
         }
 
         if target_interval > 0.0 {
+            // Sleep once per wait (bounded by the next heartbeat), leaving a
+            // 2 ms final spin window.  Chaining short sleeps while
+            // timeBeginPeriod(1) is active accumulates 1 ms rounding errors at
+            // low target rates and makes the effective rate fluctuate.
+            const SPIN_RESERVE_S: f64 = 0.002;
+            const HEARTBEAT_INTERVAL_S: f64 = 0.02;
             loop {
                 let now = qpc.now();
                 if now >= next_deadline {
                     break;
                 }
-                if now - last_send >= 0.02 {
+                if now - last_send >= HEARTBEAT_INTERVAL_S {
                     writer
                         .send(0.0, 0, channel_count, &timestamps, &values, &table_results, 0)
                         .map_err(|e| format!("heartbeat send failed: {e}"))?;
                     last_send = now;
                 }
                 let remaining = next_deadline - now;
-                if remaining > 0.0015 {
-                    let sleep_s = (remaining - 0.0015).min(0.004);
-                    if sleep_s > 0.00005 {
+                if remaining > SPIN_RESERVE_S {
+                    let until_heartbeat =
+                        (last_send + HEARTBEAT_INTERVAL_S - now).max(0.0005);
+                    let sleep_s = (remaining - SPIN_RESERVE_S)
+                        .min(until_heartbeat)
+                        .min(0.015);
+                    if sleep_s > 0.0002 {
                         thread::sleep(Duration::from_secs_f64(sleep_s));
+                    } else {
+                        std::hint::spin_loop();
                     }
                 } else {
                     std::hint::spin_loop();

@@ -6,6 +6,8 @@ V2.6.0 是采样稳定性、调试性能和关闭可靠性的大版本：在保�
 
 ### 1. 原生 C 采样子进程：C 的速度 + Python 级稳定性
 
+- **零依赖 Rust 采样进程（新增，默认优先）**：`mcu_studio/native/rust/fast_sampler.rs`，仅标准库 + `extern "system"` Windows/J-Link FFI，无第三方 crate；预分配全部 Vec/缓冲、RAII Drop 释放私有 DLL/临时副本/TCP/timer，协议与 C/Python 一致（`FSMP` 帧、独立临时目录、表格首读后严格波形优先）。`mcu_studio/native/c/fast_sampler.c` 同步迁入；默认顺序 Rust→C→Python，`MCU_STUDIO_NATIVE_SAMPLER=0` 强制 Python、`=c` 强制 C。构建脚本自动编译两个原生程序。本轮仅改代码未重新打包。
+
 - **私有 J-Link DLL 隔离**：C 子进程不再直接 `LoadLibraryA` 原 DLL，而是复制到 `%TEMP%\mcu_jlink_<pid>_<tick>_<n>.dll` 后加载，退出时删除；父进程为每个子进程分配独立 `TEMP/TMP/TMPDIR` 目录，结束或强杀后递归清理，避免多进程共享 J-Link DLL 全局状态造成断连/重连/探针卡死。
 - **默认原生 C，Python 回退**：优先运行 `runtime/fast_sampler.exe`；设置 `MCU_STUDIO_NATIVE_SAMPLER=0` 可强制 Python `fast_sampler.py` 回退；冻结版 Python 回退命令已改为 `Mcu_Studio.exe --fast-sampler`。
 - **高精度节拍**：`QueryPerformanceCounter` 时间戳、固定网格 pacing、1.5 ms 尾部自旋；实测完整应用 4 MHz 下单变量约 **3,000–3,200 Hz**，p50≈0.31 ms、p99≈0.59 ms，接近 J-Link V9 @4 MHz 底层 `ReadMem` 上限（无竞争裸读取约 0.23–0.24 ms/4 B）。J-Link V9.70/更高 SWD 时钟下按 LiveDebug 基准可更高。

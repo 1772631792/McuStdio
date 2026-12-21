@@ -18,6 +18,7 @@ SHORTCUT_SCRIPT = build.PROJECT_ROOT / "packaging" / "Create_Desktop_Shortcut.cm
 def main() -> int:
     app_name = build.validate_app_name(build.APP_NAME)
     build.validate_project_layout()
+    build.build_native_samplers()
 
     openocd_executable = OPENOCD_SOURCE / "bin" / "openocd.exe"
     openocd_scripts = OPENOCD_SOURCE / "share" / "openocd" / "scripts"
@@ -60,9 +61,11 @@ def main() -> int:
 
     bundled_openocd = release_dir / "runtime" / "OpenOCD"
     shutil.copytree(OPENOCD_SOURCE, bundled_openocd, dirs_exist_ok=True)
-    native_sampler = build.PROJECT_ROOT / "runtime" / "fast_sampler.exe"
+    for native_name in ("fast_sampler.exe", "fast_sampler_rs.exe"):
+        native_sampler = build.PROJECT_ROOT / "runtime" / native_name
     if native_sampler.is_file():
-        shutil.copy2(native_sampler, release_dir / "runtime" / "fast_sampler.exe")
+        if native_sampler.is_file():
+            shutil.copy2(native_sampler, release_dir / "runtime" / native_name)
     (release_dir / "data").mkdir(exist_ok=True)
     (release_dir / PORTABLE_MARKER).write_text(
         "MCU Studio portable data directory marker.\n",

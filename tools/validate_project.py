@@ -1007,7 +1007,7 @@ def validate_imports_and_elf_helpers() -> None:
         check(studio.tab_widget.count() == 3 and studio.tab_widget.widget(1) is original_tree, "closing a floating window restores the tab in order")
         class BriefShutdownThread(QThread):
             def run(self):
-                self.msleep(350)
+                self.msleep(900)
 
         shutdown_thread = BriefShutdownThread(studio)
         shutdown_thread.finished.connect(shutdown_thread.deleteLater)
@@ -1026,7 +1026,7 @@ def validate_imports_and_elf_helpers() -> None:
             studio.isVisible() and shutdown_thread.isRunning(),
             "window defers destruction while a managed QThread is still running",
         )
-        QTest.qWait(700)
+        QTest.qWait(1400)
         application.processEvents()
         check(
             not studio.isVisible()

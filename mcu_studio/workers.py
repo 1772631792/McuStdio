@@ -2618,23 +2618,30 @@ class HighSpeedSamplingWorker(QThread):
 
     @staticmethod
     def _native_fast_sampler_path():
-        # Native C child loads its own temporary DLL copy (same as pylink),
-        # isolating its J-Link session from the parent.  Set the environment
-        # variable to 0 to force the Python child for diagnostics.
-        if os.environ.get("MCU_STUDIO_NATIVE_SAMPLER", "").strip() == "0":
+        # Native children load their own temporary DLL copy (same as pylink),
+        # isolating their J-Link session from the parent.  Rust is preferred,
+        # then C, then the Python fallback.  Set MCU_STUDIO_NATIVE_SAMPLER=0 to
+        # force Python, or =c to force the C child for diagnostics.
+        choice = os.environ.get("MCU_STUDIO_NATIVE_SAMPLER", "").strip().lower()
+        if choice == "0":
             return None
+        names = ["fast_sampler.exe"] if choice == "c" else [
+            "fast_sampler_rs.exe", "fast_sampler.exe"
+        ]
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        candidates = []
+        directories = []
         if getattr(sys, "frozen", False):
             base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
-            candidates.append(os.path.join(base, "runtime", "fast_sampler.exe"))
-            candidates.append(
-                os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "runtime", "fast_sampler.exe")
+            directories.append(os.path.join(base, "runtime"))
+            directories.append(
+                os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "runtime")
             )
-        candidates.append(os.path.join(root, "runtime", "fast_sampler.exe"))
-        for candidate in candidates:
-            if os.path.isfile(candidate):
-                return candidate
+        directories.append(os.path.join(root, "runtime"))
+        for name in names:
+            for directory in directories:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate):
+                    return candidate
         return None
 
     def _run_jlink_subprocess_loop(self, link, parsed_channels):

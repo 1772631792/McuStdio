@@ -30,6 +30,7 @@
 
 ## V2.6.0 重点更新
 
+- **零依赖 Rust 高速采样优先**：`mcu_studio/native/rust/fast_sampler.rs`（仅 std + Windows FFI，无第三方 crate）优先于 C/Python 子进程；`mcu_studio/native/c/fast_sampler.c` 与 Rust 均使用独立私有 J-Link DLL 副本/临时目录、RAII/cleanup 清理、QPC 时间戳、严格波形优先与表格首读。构建脚本自动编译两个原生程序并按 Rust→C→Python 回退；本轮未重新打包。
 - **原生 C 子进程私有 DLL 隔离**：与 pylink 相同，C/Python 采样子进程使用独立临时 `JLink_x64.dll` 副本和独立临时目录并在结束/强杀后清理，消除与主进程共享 DLL 状态导致的断连、重连和探针卡死；默认原生 C（`MCU_STUDIO_NATIVE_SAMPLER=0` 可回退 Python）。实机 4 MHz 约 3,000–3,200 Hz，p99≈0.59 ms。
 - **首次启动表格初值保证**：启动/新出现字段必读一次（无空闲余量也最多补 8 个小字段），拿到值后高采样饱和保持严格波形优先，仅空闲余量刷新；解决首次启动纯表格变量长期“读取中…”。
 - **导出收尾卡顿修复**：内存快照 2048 点分块复制并让出 GIL；最新 28.2 s / 85,068 行导出末尾 50 点最大间隔 0.42 ms，p50=0.313 ms、p99=0.591 ms、p99.9=0.841 ms。

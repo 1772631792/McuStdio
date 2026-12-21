@@ -45,7 +45,8 @@ REQUIRED_SOURCE_FILES = (
     PROJECT_ROOT / "mcp" / "bridge_client.py",
     PROJECT_ROOT / "mcp" / "configs.py",
     PROJECT_ROOT / "mcp" / "cli.py",
-    PROJECT_ROOT / "runtime" / "fast_sampler.exe",
+    PACKAGE_DIR / "native" / "c" / "fast_sampler.c",
+    PACKAGE_DIR / "native" / "rust" / "fast_sampler.rs",
     SPEC_FILE,
     ICON_PNG,
     ICON_FILE,
@@ -90,6 +91,58 @@ def validate_output_available(executable: Path) -> None:
         raise RuntimeError(
             f"Cannot replace {executable.name}; close the running packaged application first."
         ) from exc
+
+
+def _find_tool(env_var: str, executable: str, extra_candidates=()):
+    override = os.environ.get(env_var, "").strip()
+    if override and os.path.isfile(override):
+        return override
+    found = shutil.which(executable)
+    if found:
+        return found
+    for candidate in extra_candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def build_native_samplers() -> None:
+    """Compile native C and zero-dependency Rust sampler children into runtime/."""
+    runtime_dir = PROJECT_ROOT / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    c_source = PACKAGE_DIR / "native" / "c" / "fast_sampler.c"
+    rust_source = PACKAGE_DIR / "native" / "rust" / "fast_sampler.rs"
+    c_output = runtime_dir / "fast_sampler.exe"
+    rust_output = runtime_dir / "fast_sampler_rs.exe"
+
+    gcc = _find_tool("MCU_STUDIO_GCC", "gcc", (
+        "D:/Environment/mingw64/bin/gcc.exe",
+    ))
+    if gcc:
+        run_command([
+            gcc, "-O2", "-static", "-std=c11", str(c_source),
+            "-o", str(c_output), "-lws2_32", "-lwinmm",
+        ], os.environ.copy())
+        print(f"Native C sampler built: {c_output}")
+    elif not c_output.is_file():
+        raise FileNotFoundError(
+            "No gcc found to build runtime/fast_sampler.exe and no prebuilt binary exists"
+        )
+
+    rustc = _find_tool("MCU_STUDIO_RUSTC", "rustc", (
+        os.path.expanduser("~/.cargo/bin/rustc.exe"),
+    ))
+    if rustc:
+        run_command([
+            rustc, "--edition", "2021", "-O", "-C", "panic=abort",
+            "-C", "debuginfo=0", "-C", "strip=symbols",
+            str(rust_source), "-o", str(rust_output),
+        ], os.environ.copy())
+        print(f"Native Rust sampler built: {rust_output}")
+    elif not rust_output.is_file():
+        raise FileNotFoundError(
+            "No rustc found to build runtime/fast_sampler_rs.exe and no prebuilt binary exists"
+        )
 
 
 def run_command(command: list[str], env: dict[str, str]) -> None:

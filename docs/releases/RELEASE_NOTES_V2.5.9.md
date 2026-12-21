@@ -31,7 +31,7 @@ V2.5.9 修复 CSV 导出在历史数据库异常时直接报英文错误的问�
 
 ## 构建状态
 
-- 已执行 `python build.py`、`python build_portable.py` 并生成 `dist/Mcu_Studio.exe`（50,361,217 B）与 `dist/Mcu_Studio_Portable_v2.5.9.zip`（71,596,878 B）；单文件 EXE 内已包含 `runtime/fast_sampler.exe`，便携版已包含 `runtime/fast_sampler.exe` 与 OpenOCD。
+- 已执行 `python build.py`、`python build_portable.py` 并生成最新含挂起/关闭修复的 `dist/Mcu_Studio.exe` 与 `dist/Mcu_Studio_Portable_v2.5.9.zip`；单文件 EXE 内已包含 `runtime/fast_sampler.exe`，便携版已包含 `runtime/fast_sampler.exe` 与 OpenOCD。
 - `tools/validate_project.py`、MCP 测试、`main.py --self-test` 通过。
 
 ## SHA256

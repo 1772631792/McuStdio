@@ -1700,7 +1700,10 @@ class HighSpeedSamplingWorker(QThread):
                             continue
                     except runtime_objects.LayoutReadError:
                         signature = None
-                result = runtime_objects.scan_layout(info, address, read, deadline)
+                result = runtime_objects.scan_layout(
+                    info, address, read, deadline,
+                    rtti_types=getattr(self.elf_db, "rtti_types", None),
+                )
                 signature = result.get("signature")
                 cache_entry = {
                     "address": address, "kind": info.get("kind"),

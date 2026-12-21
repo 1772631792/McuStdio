@@ -1097,6 +1097,7 @@ class ElfDatabase:
         self.readable_ranges = []
         self.writable_ranges = []
         self.pointer_size = 4
+        self.rtti_types = {}
 
     @staticmethod
     def _text(value, default=""):
@@ -1265,6 +1266,9 @@ class ElfDatabase:
             base_members = []
             template_params = []
             base_template_params = []
+            base_types = []
+            polymorphic = False
+            vptr_offset = None
             for child in die.iter_children():
                 if (child.tag in ("DW_TAG_template_type_param", "DW_TAG_template_type_parameter")
                         and "DW_AT_type" in child.attributes):
@@ -1284,8 +1288,19 @@ class ElfDatabase:
                                 )
                             )
                     continue
+                if child.tag == "DW_TAG_subprogram":
+                    virtuality = child.attributes.get("DW_AT_virtuality")
+                    if virtuality is not None:
+                        try:
+                            if int(virtuality.value) != 0:
+                                polymorphic = True
+                        except (TypeError, ValueError):
+                            pass
+                    continue
                 if child.tag == "DW_TAG_inheritance" and "DW_AT_type" in child.attributes:
                     base_type = self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
+                    base_types.append((base_type, 0 if kind == "union" else self._member_offset(
+                        child.attributes.get("DW_AT_data_member_location"))))
                     if not base_template_params and base_type.get("template_params"):
                         base_template_params = list(base_type.get("template_params") or ())
                     base_offset = 0 if kind == "union" else self._member_offset(
@@ -1305,6 +1320,11 @@ class ElfDatabase:
                 offset = 0 if kind == "union" else self._member_offset(
                     child.attributes.get("DW_AT_data_member_location")
                 )
+                if member_name.startswith("_vptr"):
+                    polymorphic = True
+                    if vptr_offset is None:
+                        vptr_offset = int(offset)
+                    continue
                 offset, field_type = self._bitfield_member(child, member_type, offset)
                 direct_members.append({
                     "name": member_name,
@@ -1323,6 +1343,15 @@ class ElfDatabase:
                 template_params = base_template_params
             if template_params:
                 parsed["template_params"] = template_params
+            for base_type, base_offset in base_types:
+                if isinstance(base_type, dict) and base_type.get("polymorphic"):
+                    polymorphic = True
+                    if vptr_offset is None:
+                        vptr_offset = int(base_offset) + int(base_type.get("vptr_offset", 0) or 0)
+                    break
+            if polymorphic:
+                parsed["polymorphic"] = True
+                parsed["vptr_offset"] = int(vptr_offset or 0)
             short_name = re.sub(
                 r"^(?:std::(?:__1::|__cxx11::|__debug::)?)", "", name
             )
@@ -1346,11 +1375,32 @@ class ElfDatabase:
                     or "vector<bool" in name
                 )
                 if is_bool_vector:
-                    parsed = {
-                        "kind": "stl_unsupported",
-                        "name": name,
-                        "size": size,
-                        "reason": "std::vector<bool> 暂不支持展开",
+                    bool_info = None
+                    if (start_field and finish_field
+                            and isinstance(start_field[1], dict)
+                            and isinstance(finish_field[1], dict)):
+                        s_wrap = [{"name": "it", "offset": 0, "type": start_field[1]}]
+                        f_wrap = [{"name": "it", "offset": 0, "type": finish_field[1]}]
+                        s_ptr = self._find_nested_member(s_wrap, "_M_p")
+                        s_off = self._find_nested_member(s_wrap, "_M_offset")
+                        f_ptr = self._find_nested_member(f_wrap, "_M_p")
+                        f_off = self._find_nested_member(f_wrap, "_M_offset")
+                        if s_ptr and s_off and f_ptr and f_off and isinstance(s_ptr[1], dict):
+                            bool_info = {
+                                "kind": "stl_vector_bool",
+                                "name": name,
+                                "size": size,
+                                "start_offset": start_field[0],
+                                "iter_p_offset": s_ptr[0],
+                                "iter_offset_offset": s_off[0],
+                                "finish_p_offset": finish_field[0] + f_ptr[0],
+                                "finish_offset_offset": finish_field[0] + f_off[0],
+                                "pointer_size": int(s_ptr[1].get("size", 4) or 4),
+                                "offset_size": int((s_off[1] or {}).get("size", 4) or 4),
+                            }
+                    parsed = bool_info or {
+                        "kind": "stl_unsupported", "name": name, "size": size,
+                        "reason": "std::vector<bool> 布局无法识别",
                     }
                 elif (isinstance(element_type, dict) and start_field and finish_field
                       and isinstance(start_field[1], dict)
@@ -1367,6 +1417,25 @@ class ElfDatabase:
                             "start_offset": start_field[0],
                             "finish_offset": finish_field[0],
                             "pointer_size": pointer_size,
+                        }
+                if (not isinstance(parsed, dict) or parsed.get("kind") in ("struct", "unknown")) and isinstance(element_type, dict):
+                    # libc++ uses __begin_/__end_ (often via inherited __vector_base).
+                    begin_field = self._find_nested_member(members, "__begin_")
+                    end_field = self._find_nested_member(members, "__end_")
+                    if (begin_field and end_field
+                            and isinstance(begin_field[1], dict)
+                            and isinstance(end_field[1], dict)
+                            and begin_field[1].get("kind") == "pointer"
+                            and end_field[1].get("kind") == "pointer"):
+                        parsed = {
+                            "kind": "stl_vector",
+                            "name": name,
+                            "size": size,
+                            "element": element_type,
+                            "start_offset": begin_field[0],
+                            "finish_offset": end_field[0],
+                            "pointer_size": int(begin_field[1].get("size", 4) or 4),
+                            "libcxx": True,
                         }
             if kind == "struct" and (
                 short_name == "string" or short_name.startswith("basic_string<")
@@ -1644,6 +1713,36 @@ class ElfDatabase:
         if parsed is not info: info.clear(); info.update(parsed)
         return info
 
+    @staticmethod
+    def _decode_rtti_name(encoded):
+        text = str(encoded or "")
+        if not text:
+            return ""
+
+        def parse_parts(value, pos, nested=False):
+            parts = []
+            while pos < len(value):
+                if nested and value[pos] == "E":
+                    return "::".join(parts), pos + 1
+                if not value[pos].isdigit():
+                    if value[pos] == "I":
+                        return "::".join(parts), len(value)
+                    return ("::".join(parts) if parts else ""), pos
+                end = pos
+                while end < len(value) and value[end].isdigit():
+                    end += 1
+                length = int(value[pos:end])
+                name = value[end:end + length]
+                if len(name) < length:
+                    return "", pos
+                parts.append(name)
+                pos = end + length
+            return "::".join(parts), pos
+
+        if text.startswith("N"):
+            return parse_parts(text, 1, True)[0]
+        return parse_parts(text, 0, False)[0]
+
     def _refresh_type_labels(self, info, seen=None):
         if not isinstance(info, dict):
             return
@@ -1687,6 +1786,8 @@ class ElfDatabase:
     def load(self, path):
         if ELFFile is None: raise RuntimeError(f"缺少 pyelftools：{ELFTOOLS_IMPORT_ERROR}\n请执行 pip install pyelftools")
         symbols, types = {}, {}
+        rtti_types = {}
+        rtti_wanted = {}
         with open(path, "rb") as stream:
             elf = ELFFile(stream)
             self.pointer_size = 4 if int(elf.elfclass) == 32 else 8
@@ -1712,6 +1813,12 @@ class ElfDatabase:
                     if (entry["st_info"]["type"] == "STT_OBJECT" and symbol.name and
                             entry["st_shndx"] != "SHN_UNDEF" and address_is_allocated(entry["st_value"])):
                         symbols.setdefault(symbol.name, int(entry["st_value"]))
+                        if symbol.name.startswith("_ZTI") and len(symbol.name) > 4:
+                            decoded = self._decode_rtti_name(symbol.name[4:])
+                            if decoded:
+                                rtti_wanted.setdefault(decoded.rsplit("::", 1)[-1], []).append(
+                                    int(entry["st_value"])
+                                )
             if elf.has_dwarf_info():
                 dwarf = elf.get_dwarf_info(); self._expr_parser = DWARFExprParser(dwarf.structs); self._type_cache = {}
 
@@ -1742,6 +1849,15 @@ class ElfDatabase:
                     source_attr = top_die.attributes.get("DW_AT_name")
                     source_file = os.path.basename(self._text(source_attr.value)) if source_attr else ""
                     for die in cu.iter_DIEs():
+                        if (die.tag in ("DW_TAG_structure_type", "DW_TAG_class_type")
+                                and "DW_AT_name" in die.attributes
+                                and not die.attributes.get("DW_AT_declaration")):
+                            class_name = self._text(die.attributes["DW_AT_name"].value)
+                            if class_name in rtti_wanted:
+                                parsed_class = self._parse_type(die)
+                                self._refresh_type_labels(parsed_class)
+                                for rtti_address in rtti_wanted[class_name]:
+                                    rtti_types[int(rtti_address)] = dict(parsed_class)
                         if die.tag != "DW_TAG_variable": continue
                         if die.attributes.get("DW_AT_declaration") and die.attributes["DW_AT_declaration"].value: continue
                         declaration = die.get_DIE_from_attribute("DW_AT_specification") if "DW_AT_specification" in die.attributes else None
@@ -1776,6 +1892,7 @@ class ElfDatabase:
         self.path, self.symbols, self.types = os.path.abspath(path), symbols, types
         self.allocated_ranges = sorted(allocated_ranges)
         self.readable_ranges = list(self.allocated_ranges)
+        self.rtti_types = rtti_types
         self.writable_ranges = sorted(writable_ranges)
 
     def resolve(self, expression):

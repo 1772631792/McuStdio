@@ -4,7 +4,8 @@ V2.5.8 增强 C++ 对象调试能力，支持继承成员、位域、`std::array
 
 ## 主要更新
 
-- **C++ / STL 类型解析增强**：支持 C++ `class`、基类继承成员、引用类型、位域、`std::array`（按 `T[N]` 下标展开）、`std::tuple/pair/optional/variant` 以及 `std::string`、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`、`unique_ptr/shared_ptr/weak_ptr` 的 DWARF 布局识别；位域按位宽/位偏移解码显示（只读）。
+- **C++ / STL 类型解析增强**：支持 C++ `class`、基类继承成员、引用类型、位域、`std::array`（按 `T[N]` 下标展开）、`std::tuple/pair/optional/variant` 以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`、`unique_ptr/shared_ptr/weak_ptr` 的 DWARF 布局识别；位域按位宽/位偏移解码显示（只读）。
+- **多态对象 RTTI 动态类型**：解析 ELF 符号表中的 typeinfo 与 DWARF 类类型，运行期从虚表指针读取 RTTI，将基类指针/智能指针自动解析为实际派生类并显示其字段，识别失败自动回退静态类型；为基础 libc++ `std::vector` 增加 `__begin_/__end_` 布局识别。
 - **运行期容器/对象展开与性能优化**：STL 容器与智能指针右键只读展开，由采样 worker 在后台限时按预算扫描运行期布局（vector/string 描述符、list 链表、map/set 红黑树中序遍历、unordered 哈希链、deque 块、optional/variant 活动值、智能指针目标）；布局结果按描述符签名缓存，未变化时只做头部快速校验、不重复遍历；子成员值继续走现有批量/预算/截止时间读取，并支持容器内嵌套结构体、动态子对象继续展开；带循环引用/越界/行数/超时保护。
 - **多层指针只读展开**：在原有单层指针展开基础上继续展开指向指针的成员，支持 `ptr->next->next` 这类链式/链表结构；每一层保留描述符复验，父指针变化时丢弃过期目标数据并自动重试，避免读到错地址或撕裂数据。
 - **`std::vector` 只读运行期展开**：变量树右键新增“展开容器内容（只读）”，从对象地址读取 `_M_start` / `_M_finish` 描述符，计算实际元素数量并列出元素及其结构体标量字段（如 `vec[0].speed`）；容器扩容、指针移动或描述符变化时自动复验、丢弃旧值并重建行；同时检查 ELF 可读地址范围并限制显示行数，避免异常描述符拖慢界面。
@@ -17,7 +18,7 @@ V2.5.8 增强 C++ 对象调试能力，支持继承成员、位域、`std::array
 
 - 数据库表结构未变化，V2.5.7 及更早版本的 `live_watch_history.db` 可直接使用。
 - 新增能力全部基于现有 ELF/DWARF 调试信息，不需要修改固件或增加镜像变量；缺少调试信息或未实例化模板类型会以“不可用/空容器”等占位状态显示，不影响旧变量。
-- STL 运行期布局以 ARM GCC/libstdc++ 常见 C++11 ABI 为准；`std::vector<bool>`、虚表/动态类型（RTTI）和 libc++ 布局暂不支持展开，会显示为不可用占位。
+- STL 运行期布局以 ARM GCC/libstdc++ 常见 C++11 ABI 为准；`std::vector<bool>` 已支持按位展开；多态对象支持基于 Itanium ABI 的 RTTI 动态类型识别（需 ELF 保留 `_ZTI`/typeinfo 符号）；libc++ 仅补充常见 `std::vector` 布局回退，其余 libc++/特殊 ABI 容器仍可能显示不可用占位。
 - 烧录提速使用原有的适配器速度配置作为目标/上限；默认档（0）时按探针类型尝试，失败自动降速回退，不会改变实时连接速度。
 
 ## 构建状态

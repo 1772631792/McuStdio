@@ -30,7 +30,7 @@
 
 ## V2.5.8 重点更新
 
-- **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；位域、指针和容器展开均为只读，不影响原有写入保护。
+- **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；多态对象指针可按虚表/RTTI 识别实际动态类型，位域、指针和容器展开均为只读，不影响原有写入保护。
 - **多层指针与 STL 运行期展开**：指针可逐层展开链式结构（如 `ptr->next->next`），每层读取后复验描述符，指针变化自动丢弃旧值并重试；STL 容器/智能指针右键“展开容器/对象内容（只读）”，由采样 worker 在后台按预算缓存布局（链表/红黑树/哈希链/deque 等），结构变化时自动复验重建，叶子值继续走批量读取，带超时、循环引用、地址范围和行数上限保护。
 - **烧录自动提速与降速回退**：OpenOCD 按探针类型尝试提高烧录时钟（ST-Link 24 MHz / J-Link 15 MHz / CMSIS-DAP 10 MHz，或使用已配置的适配器速度），CPUID 校验通过后高速烧录；提速失败自动恢复基础速度重烧。J-Link 原生烧录同样先尝试高速档，失败自动回到正常速度重试并提示降速结果。
 - **上一版 V2.5.7 内容**：内置带 scatter 读取补丁的 OpenOCD 与批量读取计划、统一采样会话（20 Hz 表刷新、周期预算/截止时间护栏）、可写 RAM 校验与固件指纹确认、相同固件跳过擦写、只读指针/复杂对象显示、波形重构与历史回看、AI/MCP 接入与原生标题栏主题等，详见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)。

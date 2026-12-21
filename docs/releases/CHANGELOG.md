@@ -2,7 +2,8 @@
 
 ## [2.5.8] - 2026-12-18
 
-- C++ / STL 类型支持增强：解析 C++ class、基类继承成员、引用、位域、`std::array`、`std::tuple`、`std::pair`、`std::optional`、`std::variant`、`std::unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`、`std::list`、`std::map/set/multimap/multiset`、`std::unordered_*`、`std::deque`；位域按位宽/位偏移解码显示（只读查看），`std::array` 按数组下标展开。
+- C++ / STL 类型支持增强：解析 C++ class、基类继承成员、引用、位域、`std::array`、`std::tuple`、`std::pair`、`std::optional`、`std::variant`、`std::unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`、`std::list`、`std::map/set/multimap/multiset`、`std::unordered_*`、`std::deque`；位域按位宽/位偏移解码显示（只读查看），`std::array`/`std::vector<bool>` 按位/下标展开；为基础 libc++ `std::vector` 增加 `__begin_/__end_` 布局回退识别。
+- 多态对象 RTTI 识别：从 DWARF/符号表提取 typeinfo，运行期通过对象虚表指针读取 RTTI 并映射到实际派生类类型（含虚表/继承类字段），无法识别时回退静态类型。
 - 运行期容器/对象展开：变量树右键“展开容器/对象内容（只读）”由采样 worker 在后台按预算扫描布局（start/finish、链表节点、红黑树中序遍历、哈希链、deque 块、智能指针/optional/variant 活动值），只在结构描述符变化时重新遍历；叶子值继续走现有批量/预算读取，支持深层嵌套与多层指针/容器；位域/指针/容器只读。
 - 只读指针展开支持多层指针链（如 `TCB -> next -> ...`、链表节点），每层保留描述符复验，指针变化时丢弃过期目标并自动重试。
 - `std::vector` 只读运行期展开：右键“展开容器内容（只读）”读取 start/finish 描述符，按实际元素数量列出成员（标量/结构体字段），容器扩容、移动或描述符变化时自动复验并重建，带可读地址范围和行数上限保护。

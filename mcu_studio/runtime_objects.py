@@ -15,7 +15,7 @@ MAX_LAYOUT_NODES = 64
 MAX_STRING_CHARS = 128
 
 DYNAMIC_KINDS = frozenset({
-    "stl_string", "stl_vector", "stl_list", "stl_tree", "stl_unordered",
+    "stl_string", "stl_vector", "stl_vector_bool", "stl_list", "stl_tree", "stl_unordered",
     "stl_deque", "stl_ptr", "stl_optional", "stl_variant", "pointer",
     "stl_unsupported",
 })
@@ -121,7 +121,7 @@ def _scan_string(info, address, read, deadline):
     return [_child("text", data_ptr, count, text_info, False)], note, signature
 
 
-def _scan_pointer(info, address, read, deadline, pointer_offset=0):
+def _scan_pointer(info, address, read, deadline, pointer_offset=0, rtti_types=None):
     pointer_size = int(info.get("pointer_size", 4) or 4)
     target_ptr = _read_uint(read, address + pointer_offset, pointer_size)
     signature = [target_ptr]
@@ -130,9 +130,64 @@ def _scan_pointer(info, address, read, deadline, pointer_offset=0):
     target_type = info.get("element") if info.get("kind") == "stl_ptr" else info.get("target")
     if not isinstance(target_type, dict):
         return [], "指针目标类型未知", signature
+    note = ""
+    if target_type.get("polymorphic") and isinstance(rtti_types, dict) and rtti_types:
+        try:
+            vptr_offset = int(target_type.get("vptr_offset", 0) or 0)
+            vptr = _read_uint(read, target_ptr + vptr_offset, pointer_size)
+            if vptr >= pointer_size:
+                typeinfo_address = _read_uint(read, vptr - pointer_size, pointer_size)
+                dynamic_type = rtti_types.get(int(typeinfo_address))
+                if isinstance(dynamic_type, dict):
+                    target_type = dynamic_type
+                    note = f"动态类型：{dynamic_type.get('name', '?')}"
+        except LayoutReadError:
+            pass
     children = []
     flatten_type(target_type, target_ptr, "*", read, children, deadline)
-    return children, ("仅展开前 128 个叶子" if len(children) >= MAX_LAYOUT_LEAVES else ""), signature
+    if len(children) >= MAX_LAYOUT_LEAVES:
+        note = (note + "，" if note else "") + "仅展开前 128 个叶子"
+    return children, note, signature
+
+
+def _scan_vector_bool(info, address, read, deadline):
+    pointer_size = int(info.get("pointer_size", 4) or 4)
+    offset_size = int(info.get("offset_size", 4) or 4)
+    start_base = address + int(info.get("start_offset", 0) or 0)
+    start_ptr = _read_uint(
+        read, start_base + int(info.get("iter_p_offset", 0) or 0), pointer_size
+    )
+    start_offset = _read_uint(
+        read, start_base + int(info.get("iter_offset_offset", 0) or 0), offset_size
+    )
+    finish_ptr = _read_uint(
+        read, address + int(info.get("finish_p_offset", 0) or 0), pointer_size
+    )
+    finish_offset = _read_uint(
+        read, address + int(info.get("finish_offset_offset", 0) or 0), offset_size
+    )
+    signature = [start_ptr, start_offset, finish_ptr, finish_offset]
+    start_bit = start_ptr * 8 + start_offset
+    finish_bit = finish_ptr * 8 + finish_offset
+    if finish_bit < start_bit:
+        raise LayoutReadError("vector<bool> 描述符无效")
+    count = finish_bit - start_bit
+    if count <= 0:
+        return [], "空容器", signature
+    children = []
+    for index in range(min(count, MAX_LAYOUT_LEAVES)):
+        bit_index = start_bit + index
+        bit_info = {
+            "kind": "scalar", "name": "bool", "size": 1, "encoding": 2,
+            "bit_size": 1, "bit_shift": bit_index % 8,
+        }
+        children.append(
+            _child(f"[{index}]", bit_index // 8, 1, bit_info, False)
+        )
+    note = f"共 {count} 位"
+    if count > len(children):
+        note += f"，仅显示前 {len(children)} 位"
+    return children, note, signature
 
 
 def _scan_sequence(info, address, read, deadline):
@@ -355,7 +410,7 @@ def _scan_deque(info, address, read, deadline):
     return children, note, signature
 
 
-def scan_layout(info, address, read, deadline):
+def scan_layout(info, address, read, deadline, rtti_types=None):
     if not isinstance(info, dict):
         raise LayoutReadError("缺少类型信息")
     kind = info.get("kind")
@@ -363,6 +418,8 @@ def scan_layout(info, address, read, deadline):
         children, note, signature = _scan_string(info, address, read, deadline)
     elif kind == "stl_vector":
         children, note, signature = _scan_sequence(info, address, read, deadline)
+    elif kind == "stl_vector_bool":
+        children, note, signature = _scan_vector_bool(info, address, read, deadline)
     elif kind == "stl_list":
         children, note, signature = _scan_list(info, address, read, deadline)
     elif kind == "stl_tree":
@@ -375,9 +432,12 @@ def scan_layout(info, address, read, deadline):
         children, note, signature = _scan_pointer(
             info, address, read, deadline,
             pointer_offset=int(info.get("pointer_offset", 0) or 0),
+            rtti_types=rtti_types,
         )
     elif kind == "pointer":
-        children, note, signature = _scan_pointer(info, address, read, deadline)
+        children, note, signature = _scan_pointer(
+            info, address, read, deadline, rtti_types=rtti_types
+        )
     elif kind == "stl_optional":
         engaged = _read_uint(
             read, address + int(info.get("engaged_offset", 0) or 0),
@@ -449,6 +509,15 @@ def quick_layout_signature(info, address, read):
         return [
             _read_uint(read, address + int(info.get("start_offset", 0) or 0), pointer_size),
             _read_uint(read, address + int(info.get("finish_offset", 4) or 4), pointer_size),
+        ]
+    if kind == "stl_vector_bool":
+        offset_size = int(info.get("offset_size", 4) or 4)
+        start_base = address + int(info.get("start_offset", 0) or 0)
+        return [
+            _read_uint(read, start_base + int(info.get("iter_p_offset", 0) or 0), pointer_size),
+            _read_uint(read, start_base + int(info.get("iter_offset_offset", 0) or 0), offset_size),
+            _read_uint(read, address + int(info.get("finish_p_offset", 0) or 0), pointer_size),
+            _read_uint(read, address + int(info.get("finish_offset_offset", 0) or 0), offset_size),
         ]
     if kind == "stl_list":
         sentinel = address + int(info.get("sentinel_offset", 0) or 0)

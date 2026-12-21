@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.6.0
+# MCU Live Watch Studio V2.6.1
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.6.0 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.6.1 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 目录
 
-- [V2.6.0 重点更新](#v260-重点更新)
+- [V2.6.1 重点更新](#v261-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
@@ -28,34 +28,29 @@
 - [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.6.0 重点更新
+## V2.6.1 重点更新
 
-- **零依赖 Rust 高速采样优先**：`mcu_studio/native/rust/fast_sampler.rs`（仅 std + Windows FFI，无第三方 crate）优先于 C/Python 子进程；`mcu_studio/native/c/fast_sampler.c` 与 Rust 均使用独立私有 J-Link DLL 副本/临时目录、RAII/cleanup 清理、QPC 时间戳、严格波形优先与表格首读。构建脚本自动编译两个原生程序并按 Rust→C→Python 回退；本轮未重新打包。
-- **原生 C 子进程私有 DLL 隔离**：与 pylink 相同，C/Python 采样子进程使用独立临时 `JLink_x64.dll` 副本和独立临时目录并在结束/强杀后清理，消除与主进程共享 DLL 状态导致的断连、重连和探针卡死；默认原生 C（`MCU_STUDIO_NATIVE_SAMPLER=0` 可回退 Python）。实机 4 MHz 约 3,000–3,200 Hz，p99≈0.59 ms。
-- **首次启动表格初值保证**：启动/新出现字段必读一次（无空闲余量也最多补 8 个小字段），拿到值后高采样饱和保持严格波形优先，仅空闲余量刷新；解决首次启动纯表格变量长期“读取中…”。
-- **导出收尾卡顿修复**：内存快照 2048 点分块复制并让出 GIL；最新 28.2 s / 85,068 行导出末尾 50 点最大间隔 0.42 ms，p50=0.313 ms、p99=0.591 ms、p99.9=0.841 ms。
-- **长时间运行/关闭可靠性**：1.2 s 无帧看门狗、停止/强制关闭/`atexit` 立即回收子进程、stderr 落临时文件并抑制 J-Link 弹窗、关闭等待 120/150 ms、重试上限 4、DB `busy_timeout=250 ms`。
-- **适配器速度精简**：仅保留 4 MHz（推荐）/8 MHz，默认 4 MHz；移除 1/2/12 MHz。
-- **可选固件 RAM 环形缓冲 8 kHz 模式**：`firmware/mcu_hs_capture.{h,c}` + `firmware/README.md`，512 槽适配小 RAM；模拟 8 kHz 间隔约 0.125 ms。
-- **继承 2.5.8/2.5.9 能力**：C++/STL 运行期展开、`vector<bool>`、RTTI 动态类型、ELF/AXF 符号/DWARF5、烧录提速/降速回退、烧录后复位选项、5 Hz 表格刷新、异步 CSV 导出与历史容错、实物烧录/性能测试与报告等，详见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)。
-- 数据库结构未变化，V2.5.9 及更早版本保存的配置数据库可直接使用。
-
-完整版本变化见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)和[更新记录](docs/releases/CHANGELOG.md)。
+- **默认切换无第三方依赖 Rust 高速采样**：`mcu_studio/native/rust/fast_sampler.rs`（仅 std + kernel32 FFI，无 Cargo crate）默认优先，C `mcu_studio/native/c/fast_sampler.c` 与 Python 依次回退；`MCU_STUDIO_NATIVE_SAMPLER=0` 强制 Python、`=c` 强制 C。
+- **Rust 与 C 节拍完全对齐**：移除 Rust 独有的 `timeBeginPeriod(1)`，等待循环用 `Sleep` 毫秒截断 + 1.5 ms 尾部自旋 + 20 ms 心跳；实测 30/200/500/1000 Hz 上报与 C 一致且稳定无跳动。
+- **内存/资源安全**：缓冲预分配与边界检查，`Drop` 自动释放私有 J-Link DLL 副本、临时目录、TCP、句柄；隔离多进程 J-Link 会话。
+- **打包升级**：`build.py` 自动从 `mcu_studio/native/{c,rust}` 编译两个原生采样程序，`build_portable.py` 与 spec 同时入包。
+- **继承 V2.6.0**：私有 DLL 隔离、看门狗/立即回收/关闭预算、首次表格初值、导出末尾 GIL 卡顿修复、4/8 MHz 档、固件 RAM 环形缓冲模式等，详见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md) 与 [V2.6.1 发布说明](docs/releases/RELEASE_NOTES_V2.6.1.md)。
+- 数据库结构未变化，V2.6.0 及更早版本配置数据库可直接使用。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.6.0 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.6.0) 提供以下附件：
+[MCU Live Watch Studio V2.6.1 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.6.1) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.6.0.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/Mcu_Studio_Portable_v2.6.0.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
-| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.6.1.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/Mcu_Studio_Portable_v2.6.1.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.6.0.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.6.1.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -465,7 +460,7 @@ python .\build_portable.py
 
 ```powershell
 python .\release.py --dry-run   # 检查令牌、产物与连通性
-python .\release.py             # 创建/更新 v2.6.0 Release 并上传附件
+python .\release.py             # 创建/更新 v2.6.1 Release 并上传附件
 ```
 
 旧的可视化上传工具仍然可用：
@@ -510,6 +505,7 @@ McuStdio/
 - [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)
 - [固件高速缓存采集接口](firmware/README.md)
 - [MCP 目录与手动接入说明](mcp/README.md)
+- [V2.6.1 发布说明](docs/releases/RELEASE_NOTES_V2.6.1.md)
 - [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)
 - [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)
 - [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)

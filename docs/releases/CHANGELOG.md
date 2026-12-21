@@ -1,5 +1,13 @@
 # 更新记录
 
+## [2.6.1] - 2026-12-21
+
+- **默认高速采样切换为无第三方依赖 Rust 子进程**：新增 `mcu_studio/native/rust/fast_sampler.rs`（仅 `std` + `kernel32` FFI），原生 C 源码迁移至 `mcu_studio/native/c/fast_sampler.c`；采样路径默认 Rust → C → Python 回退（`MCU_STUDIO_NATIVE_SAMPLER=0` 强制 Python、`=c` 强制 C）。Rust 实现预分配缓冲、RAII `Drop` 清理私有 DLL 副本/临时目录/TCP、QPC 时间戳、严格波形优先、表格首读必达与 20 ms 心跳。
+- **修复 Rust 采样频率跳动（与 C 完全对齐）**：移除 C/Python 没有的 `timeBeginPeriod(1)` 及 winmm 依赖，等待循环改为与 C 一致的 `Sleep` 毫秒截断 + 1.5 ms 尾部自旋 + 20 ms 心跳；30/200/500/1000 Hz 实测上报稳定 30/200/500/1000.0，与 C 无差异。
+- **打包脚本升级**：`build.py` 新增 `build_native_samplers()`，从 `mcu_studio/native/{c,rust}` 自动编译 `runtime/fast_sampler.exe` 与 `runtime/fast_sampler_rs.exe`；`build_portable.py`、`packaging/Mcu_Studio.spec` 同时复制/内嵌两者；单文件与便携版默认使用 Rust 子进程。
+- **测试稳定性**：关闭测试中的并发线程等待时间按新关闭预算调整；`validate_project.py` 148/148、MCP 42/42、`main.py --self-test` 通过。
+- 继承 V2.6.0 的私有 J-Link DLL 隔离、看门狗/立即回收、首次表格初值、导出尾部 GIL 卡顿修复、4/8 MHz 适配器速度、固件 RAM 环形缓冲可选模式等全部改进。
+
 ## [2.6.0] - 2026-12-21
 
 - **修复 Rust 采样频率跳动（与 C 完全对齐）**：根因是 Rust 子进程额外调用了 `timeBeginPeriod(1)`（C 和 Python 都没有），改变系统/进程计时粒度并叠加分块等待取整误差，导致只有 Rust 路径实际采样频率来回跳。现已移除 `timeBeginPeriod/timeEndPeriod` 与 winmm 依赖，Rust 等待循环逐字对齐 C：`Sleep((DWORD)((remaining-1.5ms)*1000).min(4ms))` 毫秒截断 + 最后 1.5 ms 自旋 + 20 ms 心跳。实物直接对比 C/Rust 在 30/200/500/1000 Hz 上报均严格稳定（30/200/500/1000.0，无波动）。本轮未重新打包。

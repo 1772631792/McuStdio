@@ -106,6 +106,32 @@ def _find_tool(env_var: str, executable: str, extra_candidates=()):
     return None
 
 
+def _install_native_binary(temp_path: Path, output_path: Path) -> None:
+    """Replace output atomically; tolerate a running old sampler locking it."""
+    try:
+        os.replace(temp_path, output_path)
+        return
+    except PermissionError:
+        backup = output_path.with_name(
+            f"{output_path.stem}.old-{os.getpid()}{output_path.suffix}"
+        )
+        try:
+            os.replace(output_path, backup)
+        except OSError:
+            backup = None
+        try:
+            os.replace(temp_path, output_path)
+        except OSError:
+            if backup is not None and not output_path.exists():
+                os.replace(backup, output_path)
+            raise
+        if backup is not None:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+
+
 def build_native_samplers() -> None:
     """Compile native C and zero-dependency Rust sampler children into runtime/."""
     runtime_dir = PROJECT_ROOT / "runtime"
@@ -119,10 +145,12 @@ def build_native_samplers() -> None:
         "D:/Environment/mingw64/bin/gcc.exe",
     ))
     if gcc:
+        temp_c = runtime_dir / f"fast_sampler.build-{os.getpid()}.exe"
         run_command([
             gcc, "-O2", "-static", "-std=c11", str(c_source),
-            "-o", str(c_output), "-lws2_32", "-lwinmm",
+            "-o", str(temp_c), "-lws2_32", "-lwinmm",
         ], os.environ.copy())
+        _install_native_binary(temp_c, c_output)
         print(f"Native C sampler built: {c_output}")
     elif not c_output.is_file():
         raise FileNotFoundError(
@@ -133,11 +161,13 @@ def build_native_samplers() -> None:
         os.path.expanduser("~/.cargo/bin/rustc.exe"),
     ))
     if rustc:
+        temp_rs = runtime_dir / f"fast_sampler_rs.build-{os.getpid()}.exe"
         run_command([
             rustc, "--edition", "2021", "-O", "-C", "panic=abort",
             "-C", "debuginfo=0", "-C", "strip=symbols",
-            str(rust_source), "-o", str(rust_output),
+            str(rust_source), "-o", str(temp_rs),
         ], os.environ.copy())
+        _install_native_binary(temp_rs, rust_output)
         print(f"Native Rust sampler built: {rust_output}")
     elif not rust_output.is_file():
         raise FileNotFoundError(
@@ -227,6 +257,7 @@ def run_packaged_self_test(executable: Path, env: dict[str, str]) -> None:
 def main() -> int:
     app_name = validate_app_name(APP_NAME)
     validate_project_layout()
+    build_native_samplers()
 
     executable = DIST_DIR / f"{app_name}.exe"
     validate_output_available(executable)

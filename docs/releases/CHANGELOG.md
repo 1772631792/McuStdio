@@ -1,5 +1,12 @@
 # 更新记录
 
+## [2.5.9] - 2026-12-21
+
+- 采样速率透明化：主工具栏新增“实际采样频率 / 目标频率”实时显示；当 SWD 轮询达不到目标（如 8 kHz）时用橙色显示实际降速结果，并在 tooltip 明确提示 SWD 轮询限制与 CSV 使用实际采样时间戳；需要捕捉 2 ms 级 PID 超调需固件侧 RAM 环形缓冲/定时器采样，不能依赖 SWD 轮询。
+- 节拍稳定性优化：自适应周期改用中位数成本 + 迟滞收敛，不再因偶发尖峰长期降速或频繁抖动；波形采样与 5 Hz 表格读取共享周期时，限制表格批次占用（最多额外 1024 B / 8 条命令），避免大结构体表格刷新拉长波形采样间隔。实测 16 路目标 1 kHz 稳定约 496 Hz；单路 8 kHz 目标实际约 977–995 Hz，间隔 p50≈0.98 ms / p90≈1.07 ms / p99≈1.95 ms（不再出现大量 3–10 ms 随机间隔；仍无法达到真正 8 kHz）。
+- CSV 导出容错：历史数据库损坏（database disk image is malformed）、被占用或缺失 sample_history 表时不再弹出英文异常并中止，改为中文提示并回退为仅导出当前内存中的采样数据；历史数据可用时保持原有合并导出。
+- 文档与测试：更新测试报告与说明，版本升至 2.5.9；数据库结构未变化，V2.5.8 及更早版本配置可直接使用。
+
 ## [2.5.8] - 2026-12-18
 
 - C++ / STL 类型支持增强：解析 C++ class、基类继承成员、引用、位域、`std::array`、`std::tuple`、`std::pair`、`std::optional`、`std::variant`、`std::unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`、`std::list`、`std::map/set/multimap/multiset`、`std::unordered_*`、`std::deque`；位域按位宽/位偏移解码显示（只读查看），`std::array`/`std::vector<bool>` 按位/下标展开；为基础 libc++ `std::vector` 增加 `__begin_/__end_` 布局回退识别。

@@ -1603,7 +1603,7 @@ class HistoryQueryWorker(QThread):
 class CsvExportPrepareWorker(QThread):
     """Collect memory + SQLite samples for CSV export without blocking the GUI."""
 
-    ready_signal = pyqtSignal(object, str)
+    ready_signal = pyqtSignal(object, str, str)
 
     def __init__(self, database_path, profile_id, session_id, memory_snapshots, parent=None):
         super().__init__(parent)
@@ -1612,11 +1612,34 @@ class CsvExportPrepareWorker(QThread):
         self.session_id = str(session_id or "")
         self.memory_snapshots = list(memory_snapshots or [])
 
+    @staticmethod
+    def _friendly_db_error(error):
+        text = str(error or "")
+        low = text.lower()
+        if "database disk image is malformed" in low:
+            return "历史数据库文件损坏（database disk image is malformed），无法读取历史记录"
+        if "database is locked" in low or "database table is locked" in low:
+            return "历史数据库正被占用（database is locked），暂时无法读取历史记录"
+        if "file is not a database" in low:
+            return "历史数据库文件不是有效的 SQLite 数据库（file is not a database）"
+        if "no such table" in low:
+            return "历史数据库缺少 sample_history 表，无法读取历史记录"
+        if "unable to open" in low:
+            return "无法打开历史数据库文件，无法读取历史记录"
+        if "disk i/o error" in low:
+            return "历史数据库磁盘读取错误（disk I/O error），无法读取历史记录"
+        return f"历史数据库读取失败：{text}"
+
     def run(self):
         connection = None
+        db_warning = ""
         try:
-            connection = sqlite3.connect(self.database_path, timeout=10.0)
-            cursor = connection.cursor()
+            try:
+                connection = sqlite3.connect(self.database_path, timeout=10.0)
+                cursor = connection.cursor()
+            except sqlite3.Error as exc:
+                db_warning = self._friendly_db_error(exc)
+                cursor = None
             prepared = []
             for channel, path, memory_rows in self.memory_snapshots:
                 def fetch_rows(session_value):
@@ -1636,16 +1659,21 @@ class CsvExportPrepareWorker(QThread):
                     return rows
 
                 database_rows = []
-                if self.session_id:
-                    database_rows = fetch_rows(self.session_id)
-                if not database_rows and not memory_rows:
-                    row = cursor.execute(
-                        "SELECT session_id FROM sample_history "
-                        "WHERE profile_id=? AND variable=? ORDER BY id DESC LIMIT 1",
-                        (self.profile_id, path),
-                    ).fetchone()
-                    if row is not None:
-                        database_rows = fetch_rows(row[0])
+                if cursor is not None and not db_warning:
+                    try:
+                        if self.session_id:
+                            database_rows = fetch_rows(self.session_id)
+                        if not database_rows and not memory_rows:
+                            row = cursor.execute(
+                                "SELECT session_id FROM sample_history "
+                                "WHERE profile_id=? AND variable=? ORDER BY id DESC LIMIT 1",
+                                (self.profile_id, path),
+                            ).fetchone()
+                            if row is not None:
+                                database_rows = fetch_rows(row[0])
+                    except sqlite3.Error as exc:
+                        db_warning = self._friendly_db_error(exc)
+                        database_rows = []
                 memory_rows = sorted(
                     ((float(t_value), float(v_value)) for t_value, v_value in memory_rows),
                     key=lambda item: item[0],
@@ -1682,9 +1710,9 @@ class CsvExportPrepareWorker(QThread):
                 if pending_stamp is not None:
                     merged_rows.append((pending_stamp, pending_value))
                 prepared.append((channel, path, merged_rows))
-            self.ready_signal.emit(prepared, "")
+            self.ready_signal.emit(prepared, "", db_warning)
         except Exception as exc:  # noqa: BLE001
-            self.ready_signal.emit(None, str(exc))
+            self.ready_signal.emit(None, str(exc), "")
         finally:
             if connection is not None:
                 try:
@@ -1786,8 +1814,14 @@ class CsvExportWriteWorker(QThread):
                 "variables": len(self.snapshots),
                 "export_all": self.export_all,
             })
-        except (OSError, csv.Error, ValueError) as exc:
-            self.finished_signal.emit(False, str(exc), {"filename": filename})
+        except OSError as exc:
+            reason = getattr(exc, "strerror", "") or str(exc)
+            self.finished_signal.emit(
+                False, f"无法写入 CSV 文件（可能被占用、无权限或磁盘空间不足）：{reason}",
+                {"filename": filename},
+            )
+        except (csv.Error, ValueError) as exc:
+            self.finished_signal.emit(False, f"CSV 生成失败：{exc}", {"filename": filename})
 
 
 class HighSpeedSamplingWorker(QThread):
@@ -2109,16 +2143,22 @@ class HighSpeedSamplingWorker(QThread):
                 (("t", key), address, size) for key, address, size in entries
             ]
 
+        max_bytes = SAMPLING_CYCLE_MAX_BYTES
+        max_commands = SAMPLING_CYCLE_MAX_COMMANDS
+        if wave_items:
+            # Keep low-rate table reads from creating multi-millisecond gaps in
+            # waveform sampling; table rows rotate through the remaining budget.
+            wave_cost = self._plan_cost(openocd_mode, wave_items)
+            max_bytes = min(max_bytes, wave_cost[0] + 1024)
+            max_commands = min(max_commands, wave_cost[1] + 8)
         all_cost = self._plan_cost(openocd_mode, as_items(ordered))
-        if (all_cost[0] <= SAMPLING_CYCLE_MAX_BYTES
-                and all_cost[1] <= SAMPLING_CYCLE_MAX_COMMANDS):
+        if all_cost[0] <= max_bytes and all_cost[1] <= max_commands:
             return ordered, 0
 
         def fits(prefix_count):
             items = wave_items if prefix_count <= 0 else as_items(ordered[:prefix_count])
             cost = self._plan_cost(openocd_mode, items)
-            return (cost[0] <= SAMPLING_CYCLE_MAX_BYTES
-                    and cost[1] <= SAMPLING_CYCLE_MAX_COMMANDS)
+            return cost[0] <= max_bytes and cost[1] <= max_commands
 
         low, high, best = 0, count, 0
         while low <= high:
@@ -2144,13 +2184,7 @@ class HighSpeedSamplingWorker(QThread):
         return max(0.02, min(0.25, effective * 8.0))
 
     def _record_cycle(self, duration_s, now_mono):
-        """Adapt the effective sample period using robust read cost.
-
-        Use the 80th percentile of recent cycle durations so a single USB /
-        debug-probe latency spike cannot force a large multi-second backoff,
-        then recover directly to the cost-derived period after a short stable
-        window.
-        """
+        """Adapt the effective sample period with median cost + hysteresis."""
         if self._target_interval <= 0.0:
             return
         self._recent_durations.append(max(0.0, float(duration_s)))
@@ -2159,8 +2193,7 @@ class HighSpeedSamplingWorker(QThread):
         if count < 8:
             return
         ordered = sorted(self._recent_durations)
-        index = min(count - 1, max(0, int(math.ceil(count * 0.7)) - 1))
-        cost = ordered[index]
+        cost = ordered[count // 2]
         target = self._target_interval
         threshold = 0.85
         required = math.ceil(cost / threshold * 1000.0) / 1000.0
@@ -2172,16 +2205,16 @@ class HighSpeedSamplingWorker(QThread):
             self._consecutive_successes = 0
             self._last_backoff_at = now_mono
             return
-        if desired > effective * 1.05:
-            next_interval = min(10.0, max(effective * 1.08, desired))
+        if desired > effective * 1.15:
+            next_interval = min(10.0, max(effective * 1.10, desired))
             if next_interval > effective:
                 self._effective_interval = next_interval
                 self._consecutive_successes = 0
                 self._last_backoff_at = now_mono
         elif (
-            effective > desired * 1.05
-            and self._consecutive_successes >= 12
-            and now_mono - self._last_backoff_at >= 0.35
+            desired < effective * 0.65
+            and self._consecutive_successes >= 24
+            and now_mono - self._last_backoff_at >= 1.0
         ):
             self._effective_interval = max(target, desired)
             self._consecutive_successes = 0

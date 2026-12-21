@@ -534,7 +534,7 @@ class _WindowWorkspaceMixin:
         )
         self._csv_export_prepare_worker = worker
 
-        def ready(snapshots, error, target_path=preferred_path, source=worker):
+        def ready(snapshots, error, warning="", target_path=preferred_path, source=worker):
             if getattr(self, "_csv_export_prepare_worker", None) is source:
                 self._csv_export_prepare_worker = None
             try:
@@ -547,6 +547,12 @@ class _WindowWorkspaceMixin:
                     self.lbl_status_text.setText("CSV 导出准备失败")
                 QMessageBox.warning(self, "导出 CSV 失败", str(error))
                 return
+            self._csv_export_warning = str(warning or "")
+            if self._csv_export_warning:
+                QMessageBox.warning(
+                    self, "历史数据读取失败",
+                    self._csv_export_warning + "\n\n将仅使用当前内存中的采样数据继续导出。",
+                )
             try:
                 self._show_csv_export_dialog(snapshots, target_path)
             except Exception as exc:  # noqa: BLE001
@@ -673,6 +679,10 @@ class _WindowWorkspaceMixin:
             text = f"已导出 {variables} 个变量、{lines:,} 个时间点。\n{filename}"
         else:
             text = f"已导出 {lines:,} 个采样点。\n{filename}"
+        warning = str(getattr(self, "_csv_export_warning", "") or "")
+        self._csv_export_warning = ""
+        if warning:
+            text += f"\n\n注意：{warning}；本次仅导出了当前内存中的数据。"
         if hasattr(self, "lbl_status_text"):
             self.lbl_status_text.setText("CSV 导出完成")
         QMessageBox.information(self, "导出完成", text)

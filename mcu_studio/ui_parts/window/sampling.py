@@ -171,19 +171,47 @@ class _WindowSamplingMixin:
 
     def _refresh_sampling_rate_tooltip(self):
         rate = getattr(self, "_sampling_rate_hz", None)
+        pacing = getattr(self, "_sampling_pacing", None)
+        label = getattr(self, "lbl_sample_actual", None)
+        neutral = (
+            self.theme_colors.get("neutral_text", "#8e8e93")
+            if hasattr(self, "theme_colors") else "#8e8e93"
+        )
         if rate is None:
+            if label is not None:
+                label.setText("实际 --")
+                label.setStyleSheet(
+                    f"color: {neutral}; font-family: 'Consolas'; font-size: 11px;"
+                )
+                label.setToolTip(
+                    "尚未开始采样；SWD 轮询受探针吞吐限制，目标过高会自动降速"
+                )
             return
         text = f"实际采样频率约 {rate:.1f} Hz"
-        pacing = getattr(self, "_sampling_pacing", None)
+        throttled = False
         if pacing:
             target_hz, effective_hz = pacing
             if (math.isfinite(target_hz) and math.isfinite(effective_hz)
                     and target_hz > 0.0 and effective_hz > 0.0
                     and effective_hz < target_hz * 0.95):
+                throttled = True
                 text += (
                     f" · 目标 {target_hz:g} Hz，探针吞吐不足，"
                     f"已自动降速到约 {effective_hz:.1f} Hz"
                 )
+        text += "\n提示：SWD 轮询无法保证 8 kHz 级别高速采样，高目标会自动降速；CSV 中为实际采样时间戳"
+        if label is not None:
+            if throttled and pacing:
+                label.setText(f"实际 {rate:.0f} Hz / 目标 {pacing[0]:g} Hz")
+                label.setStyleSheet(
+                    "color: #ff9f0a; font-family: 'Consolas'; font-size: 11px;"
+                )
+            else:
+                label.setText(f"实际 {rate:.0f} Hz")
+                label.setStyleSheet(
+                    f"color: {neutral}; font-family: 'Consolas'; font-size: 11px;"
+                )
+            label.setToolTip(text)
         for name in ("wave_hz_combo", "custom_hz_edit"):
             widget = getattr(self, name, None)
             if widget is not None:

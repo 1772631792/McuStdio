@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.5.8
+# MCU Live Watch Studio V2.5.9
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.5.8 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.5.9 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 目录
 
-- [V2.5.8 重点更新](#v258-重点更新)
+- [V2.5.9 重点更新](#v259-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
@@ -28,33 +28,30 @@
 - [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.5.8 重点更新
+## V2.5.9 重点更新
 
-- **原生 J-Link 读取优化与烧录复位选项**：合并相邻可读段、跨段合并窗口 128 B / 单块 1024 B 并缓存读取计划，16 路分散变量 200 Hz 稳定，1 kHz 目标自适应稳定在约 333 Hz（轻负载短时约 495 Hz）；登录页新增“烧录后复位并运行 MCU”（默认勾选），取消后烧录校验完成不复位并保持暂停；实物 J-Link 已验证复位运行、不复位暂停与同固件跳过。
-- **界面/导出性能与测试**：变量表固定 5 Hz 刷新，波形独立高速采样；CSV 导出改为后台准备/流式写盘，百万行历史导出调用约 1–2 ms 返回；`clear_saved_history` 后台清空并压缩数据库；新增 `tools/benchmark_ui.py`、`tools/hw_flash_smoke.py` 与 [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)。
-- **ELF 变量提取更稳**：以 ELF 符号表为主、DWARF 补类型，支持 `static volatile` 本地变量、编译器重命名符号（`name.4` / `_ZL...`）、DWARF5 `DW_OP_addrx`、按 `DW_AT_decl_file` 归属源文件与重名区分；新增解析预算/诊断、函数符号表与地址行表查询；无 DWARF 位置时按地址/名称回退并按符号大小推断基础类型。
-- **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；多态对象指针可按虚表/RTTI 识别实际动态类型，位域、指针和容器展开均为只读，不影响原有写入保护。
-- **多层指针与 STL 运行期展开**：指针可逐层展开链式结构（如 `ptr->next->next`），每层读取后复验描述符，指针变化自动丢弃旧值并重试；STL 容器/智能指针右键“展开容器/对象内容（只读）”，由采样 worker 在后台按预算缓存布局（链表/红黑树/哈希链/deque 等），结构变化时自动复验重建，叶子值继续走批量读取，带超时、循环引用、地址范围和行数上限保护。
-- **烧录自动提速与降速回退**：OpenOCD 按探针类型尝试提高烧录时钟（ST-Link 24 MHz / J-Link 15 MHz / CMSIS-DAP 10 MHz，或使用已配置的适配器速度），CPUID 校验通过后高速烧录；提速失败自动恢复基础速度重烧。J-Link 原生烧录同样先尝试高速档，失败自动回到正常速度重试并提示降速结果。
-- **上一版 V2.5.7 内容**：内置带 scatter 读取补丁的 OpenOCD 与批量读取计划、统一采样会话（5 Hz 表刷新、周期预算/截止时间护栏）、可写 RAM 校验与固件指纹确认、相同固件跳过擦写、只读指针/复杂对象显示、波形重构与历史回看、AI/MCP 接入与原生标题栏主题等，详见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)。
-- 数据库结构未变化，V2.5.7 及更早版本保存的配置数据库可直接使用。
+- **采样实际频率透明化**：顶部采样区显示“实际 Hz / 目标 Hz”；SWD 轮询达不到 8 kHz 等目标时以橙色提示实际降速结果，并在 CSV 中保留真实采样时间戳，避免误以为已按 8 kHz 采样（单路实测约 1 kHz，2 ms PID 超调需固件 RAM 环形缓冲/定时器采样才能可靠捕捉）。
+- **采样节拍稳定与表格解耦**：自适应周期改为中位数成本 + 迟滞控制，不再长时间降到 143 Hz 或频繁在 1–3 ms 间抖动；5 Hz 表格读取增加每周期预算上限（额外 1024 B / 8 命令），大结构体展开时波形采样间隔更稳定。
+- **CSV 导出容错**：历史数据库损坏（`database disk image is malformed`）、被占用或缺少表时不再弹出一串英文并中止，改为中文说明并回退到仅导出当前内存数据；历史正常时仍合并 SQLite 历史与内存数据。
+- **V2.5.8 内容**：C++/STL 容器与智能指针运行期展开、`vector<bool>`、RTTI 动态类型、ELF/AXF 符号/DWARF5 `addrx`/函数行表/诊断、烧录提速与降速回退、烧录后复位选项、5 Hz 表格刷新、异步 CSV 导出、登录/主窗口布局与右键菜单修复、实物烧录与性能测试报告等，详见 [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)。
+- 数据库结构未变化，V2.5.8 及更早版本保存的配置数据库可直接使用。
 
-完整版本变化见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)和[更新记录](docs/releases/CHANGELOG.md)。
+完整版本变化见 [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)和[更新记录](docs/releases/CHANGELOG.md)。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.5.8 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.8) 提供以下附件：
+[MCU Live Watch Studio V2.5.9 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.9) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.8/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.5.8.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.8/Mcu_Studio_Portable_v2.5.8.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.8/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
-| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.8/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.5.9.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/Mcu_Studio_Portable_v2.5.9.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.5.8.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.5.9.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -464,7 +461,7 @@ python .\build_portable.py
 
 ```powershell
 python .\release.py --dry-run   # 检查令牌、产物与连通性
-python .\release.py             # 创建/更新 v2.5.8 Release 并上传附件
+python .\release.py             # 创建/更新 v2.5.9 Release 并上传附件
 ```
 
 旧的可视化上传工具仍然可用：
@@ -508,6 +505,7 @@ McuStdio/
 - [AI 接入（HTTP + MCP）](docs/8-AI接入与MCP.md)
 - [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)
 - [MCP 目录与手动接入说明](mcp/README.md)
+- [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)
 - [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)
 - [V2.5.7 发布说明](docs/releases/RELEASE_NOTES_V2.5.7.md)
 - [V2.5.6 发布说明](docs/releases/RELEASE_NOTES_V2.5.6.md)

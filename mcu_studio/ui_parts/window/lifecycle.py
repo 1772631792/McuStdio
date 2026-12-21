@@ -565,6 +565,15 @@ class _WindowLifecycleMixin:
         top.addWidget(sampling_caption)
         top.addWidget(self.wave_hz_combo)
         top.addWidget(self.custom_hz_edit)
+        self.lbl_sample_actual = QLabel("实际 --")
+        self.lbl_sample_actual.setToolTip(
+            "当前实际采样频率；SWD 轮询受探针吞吐限制，目标过高会自动降速并在此显示"
+        )
+        self.lbl_sample_actual.setStyleSheet(
+            f"color: {self.theme_colors.get('neutral_text', '#8e8e93')}; "
+            "font-family: 'Consolas'; font-size: 11px;"
+        )
+        top.addWidget(self.lbl_sample_actual)
 
         action_strip = QFrame()
         action_strip.setObjectName("actionStrip")

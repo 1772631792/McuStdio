@@ -235,16 +235,14 @@ class LoginConfigDialog(QDialog):
 
         self.adapter_speed_combo = QComboBox()
         for speed_khz, label in (
-            (0, "默认（推荐）"),
-            (1000, "1 MHz"),
-            (2000, "2 MHz"),
-            (4000, "4 MHz"),
+            (4000, "4 MHz（推荐）"),
             (8000, "8 MHz"),
         ):
             self.adapter_speed_combo.addItem(label, speed_khz)
         self.adapter_speed_combo.setToolTip(
-            "SWD/JTAG 适配器速度：默认使用探针/配置文件速度，正常使用无需修改；\n"
-            "需要更快下载或采样时可选择更高频率，速度过高可能导致连接不稳定。"
+            "SWD/JTAG 适配器速度：仅保留 4 MHz / 8 MHz；\n"
+            "4 MHz 最稳定（默认推荐），8 MHz 仅在短排线/信号良好时尝试，"
+            "旧款 J-Link 或长排线可能因重试反而变慢。"
         )
         form.addRow("适配器速度", self.adapter_speed_combo)
 
@@ -410,18 +408,13 @@ class LoginConfigDialog(QDialog):
 
     def toggle_engine_fields(self):
         is_jlink = (self.driver_mode_combo.currentIndex() == 0)
-        self.adapter_speed_combo.setItemText(
-            0,
-            "默认（推荐，4 MHz）" if is_jlink else "默认（推荐，1 MHz）",
-        )
         self.adapter_speed_combo.setToolTip(
             (
-                "J-Link 默认连接速度 4 MHz；正常使用无需修改。\n"
+                "J-Link 连接速度：4 MHz（推荐）最稳定；8 MHz 仅短排线/新款探针尝试。\n"
                 if is_jlink else
-                "OpenOCD 默认适配器速度 1 MHz（跟随配置文件）；正常使用无需修改。\n"
+                "OpenOCD 适配器速度：4 MHz（推荐）最稳定；8 MHz 需探针与信号支持。\n"
             )
-            + "需要更快下载或采样时可选择 1/2/4/8 MHz；老款 J-Link 或较长排线建议保持默认 4 MHz，"
-              "8 MHz 可能因 SWD 信号余量不足产生重试，反而变慢或增加采样抖动。"
+            + "8 MHz 在旧款探针或较长排线下可能因 SWD 信号余量不足产生重试，反而变慢或增加采样抖动。"
         )
         self.jlink_dir_edit.setEnabled(is_jlink)
         self.btn_jl_dir.setEnabled(is_jlink)
@@ -784,8 +777,8 @@ class LoginConfigDialog(QDialog):
             saved_speed = 0
         speed_index = self.adapter_speed_combo.findData(saved_speed)
         if speed_index < 0:
-            # Previously saved 12 MHz (removed from supported options) falls
-            # back to the safe default (4 MHz for J-Link).
+            # Only 4 MHz / 8 MHz are supported; older saved values
+            # (0/1/2/12 MHz) fall back to the safe 4 MHz default.
             speed_index = 0
         self.adapter_speed_combo.setCurrentIndex(speed_index)
 

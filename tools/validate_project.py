@@ -337,13 +337,17 @@ def validate_imports_and_elf_helpers() -> None:
         check(
             not hasattr(login, "probe_serial_edit")
             and not hasattr(login, "adapter_speed_edit")
-            and default_speed == 0
+            and default_speed == 4000
             and selected_speed == 8000
-            and login.adapter_speed_combo.findData(12000) < 0
+            and login.adapter_speed_combo.count() == 2
+            and login.adapter_speed_combo.findData(4000) >= 0
             and login.adapter_speed_combo.findData(8000) >= 0
+            and login.adapter_speed_combo.findData(1000) < 0
+            and login.adapter_speed_combo.findData(2000) < 0
+            and login.adapter_speed_combo.findData(12000) < 0
             and "4 MHz" in jlink_default_label
-            and "1 MHz" in openocd_default_label,
-            "configuration uses automatic probe selection with default adapter speed and optional faster presets",
+            and "4 MHz" in openocd_default_label,
+            "configuration keeps only 4 MHz and 8 MHz adapter speed options (4 MHz default)",
         )
         hinted = login._friendly_openocd_error(
             "LIBUSB_ERROR_NOT_SUPPORTED\nError: No J-Link device found"

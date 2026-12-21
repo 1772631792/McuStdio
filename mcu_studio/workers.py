@@ -12,7 +12,10 @@ import tempfile
 import csv
 import ctypes
 import heapq
+import json
+import pickle
 import struct
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -2553,6 +2556,250 @@ class HighSpeedSamplingWorker(QThread):
             specs.append((int(block_start), int(block_size), buffer, decoders))
         return specs
 
+    @staticmethod
+    def _jlink_can_spawn_sampler(link):
+        reader = HighSpeedSamplingWorker._jlink_direct_readmem(link)
+        return reader is not None and type(reader).__name__ in ("_FuncPtr", "_CFuncPtr")
+
+    def _service_jlink_auxiliary(self, link, wave_items, aux):
+        cycle_start = time.perf_counter()
+        now_mono = time.monotonic()
+        if cycle_start >= aux["next_table_check"]:
+            aux["next_table_check"] = cycle_start + 0.01
+            requests, interval, _version = self._snapshot_table_requests()
+            aux["table_requests"] = requests
+            aux["table_interval"] = interval
+        if aux["table_requests"] and cycle_start >= aux["next_table_due"]:
+            selected, self._table_cursor = self._select_table_requests(
+                False, wave_items, aux["table_requests"]
+            )
+            aux["next_table_due"] = cycle_start + aux["table_interval"]
+            if selected:
+                table_items = [
+                    (("t", key), address, size)
+                    for key, address, size in selected
+                ]
+                try:
+                    with self.jlink_lock:
+                        results = self._jlink_read_all(link, table_items)
+                    self.table_signal.emit(
+                        {key: results.get(("t", key)) for key, _a, _s in selected},
+                        {key for key, _a, _s in selected},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._report_warning(f"采样表格读取失败，正在重试：{exc}")
+        if cycle_start >= aux["next_layout_check"]:
+            aux["next_layout_check"] = cycle_start + 0.2
+            if self._peek_layout_requests():
+                aux["next_layout_due"] = cycle_start
+        if now_mono >= aux["next_layout_due"]:
+            aux["next_layout_due"] = now_mono + max(0.1, float(self._layout_interval))
+            try:
+                self._process_layout_requests(jlink_link=link)
+            except Exception:
+                pass
+
+    def _run_jlink_subprocess_loop(self, link, parsed_channels):
+        """Run fast polling in a separate OS process to avoid GUI GIL jitter."""
+        if not self._jlink_can_spawn_sampler(link):
+            return False
+        plan_channels = [
+            {"ch_idx": ch["ch_idx"], "addr": ch["addr"], "width": ch["width"]}
+            for ch in parsed_channels
+        ]
+        blocks = build_contiguous_read_blocks(
+            plan_channels,
+            max_bytes=1024,
+            max_gap=128 if self._readable_ranges else 0,
+            allowed_ranges=self._readable_ranges,
+        )
+        by_idx = {ch["ch_idx"]: ch for ch in parsed_channels}
+        channel_specs = []
+        index_by_ch = {}
+        for ch in parsed_channels:
+            index_by_ch[ch["ch_idx"]] = len(channel_specs)
+            channel_specs.append({
+                "ch_idx": int(ch["ch_idx"]),
+                "addr": int(ch["addr"]),
+                "width": int(ch["width"]),
+                "is_float": bool(ch.get("is_float")),
+                "is_signed": bool(ch.get("is_signed")),
+                "bit_size": int(ch.get("bit_size", 0) or 0),
+                "bit_shift": int(ch.get("bit_shift", 0) or 0),
+            })
+        block_specs = []
+        for block_start, block_size, members in blocks:
+            block_members = []
+            for member in members:
+                channel = by_idx[int(member["ch_idx"])]
+                block_members.append({
+                    "index": index_by_ch[int(member["ch_idx"])],
+                    "offset": int(channel["addr"]) - int(block_start),
+                })
+            block_specs.append({
+                "start": int(block_start),
+                "size": int(block_size),
+                "members": block_members,
+            })
+        listener = None
+        connection = None
+        process = None
+        started = False
+        stderr_text = ""
+        try:
+            try:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                listener.settimeout(12.0)
+            except Exception:
+                return False
+            port = int(listener.getsockname()[1])
+            payload = {
+                "port": port,
+                "jlink_dll_dir": str(getattr(self.config, "jlink_dll_dir", "")),
+                "connect_device": str(
+                    getattr(self.config, "jlink_connect_device", "")
+                    or getattr(self.config, "jlink_device", "")
+                ),
+                "speed_khz": int(jlink_connect_speed_khz(self.config)),
+                "target_interval": float(self._target_interval or 0.0),
+                "channels": channel_specs,
+                "blocks": block_specs,
+            }
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if getattr(sys, "frozen", False):
+                command = [sys.executable, "--fast-sampler"]
+            else:
+                command = [sys.executable, "-m", "mcu_studio.fast_sampler"]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+            creationflags = 0x08000000 if os.name == "nt" else 0
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    cwd=root,
+                    env=env,
+                    creationflags=creationflags,
+                )
+                process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                process.stdin.flush()
+                connection, _addr = listener.accept()
+                try:
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                connection.settimeout(0.05)
+            except Exception:
+                return False
+            finally:
+                try:
+                    listener.close()
+                except Exception:
+                    pass
+            wave_items = [
+                (("w", channel["ch_idx"]), channel["addr"], channel["width"])
+                for channel in parsed_channels
+            ]
+            aux = {
+                "table_requests": [],
+                "table_interval": 0.2,
+                "next_table_due": time.perf_counter(),
+                "next_table_check": time.perf_counter(),
+                "next_layout_check": time.perf_counter() + 0.1,
+                "next_layout_due": time.perf_counter() + 0.4,
+            }
+
+            def recv_exact(count):
+                chunks = bytearray()
+                while len(chunks) < count:
+                    if not self.running:
+                        return None
+                    try:
+                        part = connection.recv(count - len(chunks))
+                    except socket.timeout:
+                        self._service_jlink_auxiliary(link, wave_items, aux)
+                        continue
+                    except OSError:
+                        return None
+                    if not part:
+                        return None
+                    chunks.extend(part)
+                return bytes(chunks)
+
+            while self.running:
+                header = recv_exact(4)
+                if header is None:
+                    break
+                frame_length = struct.unpack("<I", header)[0]
+                if frame_length <= 0 or frame_length > 64 * 1024 * 1024:
+                    raise RuntimeError("fast sampler IPC frame invalid")
+                raw = recv_exact(frame_length)
+                if raw is None:
+                    break
+                batch, measured_rate = pickle.loads(raw)
+                started = True
+                if measured_rate is not None:
+                    actual_hz = float(measured_rate)
+                    target_hz = (1.0 / self._target_interval
+                                 if self._target_interval > 0.0 else actual_hz)
+                    self.rate_signal.emit(actual_hz)
+                    self.pacing_signal.emit(
+                        target_hz,
+                        min(actual_hz, target_hz) if target_hz > 0 else actual_hz,
+                    )
+                    self.is_link_alive = True
+                if batch:
+                    self._emit_or_buffer(batch)
+                self._service_jlink_auxiliary(link, wave_items, aux)
+            if self.running and not started:
+                try:
+                    stderr_text = (process.stderr.read() or b"").decode(
+                        "utf-8", errors="replace"
+                    ).strip()
+                except Exception:
+                    stderr_text = ""
+                return False
+            if self.running and started:
+                self._report_warning(
+                    "高速采样子进程已退出，正在回退重试"
+                    + (f"：{stderr_text}" if stderr_text else "")
+                )
+            return started
+        except Exception as exc:  # noqa: BLE001
+            if not started:
+                return False
+            self._report_warning(f"高速采样子进程异常：{exc}")
+            return True
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            if process is not None:
+                try:
+                    if process.stdin is not None:
+                        process.stdin.close()
+                except Exception:
+                    pass
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                    except Exception:
+                        pass
+                try:
+                    process.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+
     def _run_jlink_fast_loop(self, link, parsed_channels):
         """Max-throughput native J-Link polling loop using direct ReadMem.
 
@@ -2998,6 +3245,11 @@ class HighSpeedSamplingWorker(QThread):
                 return
         if (not openocd_mode and self.jlink is not None and parsed_channels
                 and self._jlink_direct_readmem(self.jlink) is not None):
+            if (bool(getattr(self.config, "fast_sampler_process", True))
+                    and self._jlink_can_spawn_sampler(self.jlink)):
+                if self._run_jlink_subprocess_loop(self.jlink, parsed_channels):
+                    self.active_socket = None
+                    return
             handled = self._run_jlink_fast_loop(self.jlink, parsed_channels)
             if handled:
                 self.active_socket = None

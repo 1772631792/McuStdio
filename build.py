@@ -36,6 +36,7 @@ REQUIRED_SOURCE_FILES = (
     # The facade delegates to these packages; a missing one would only surface
     # as a runtime ImportError inside the packaged EXE.
     PACKAGE_DIR / "ai_bridge.py",
+    PACKAGE_DIR / "fast_sampler.py",
     PACKAGE_DIR / "ui_parts" / "__init__.py",
     PACKAGE_DIR / "ui_parts" / "window" / "__init__.py",
     PROJECT_ROOT / "mcp" / "__init__.py",

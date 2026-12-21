@@ -73,6 +73,10 @@ if __name__ == "__main__":
         from mcp.server import main as mcp_main
 
         raise SystemExit(mcp_main())
+    if "--fast-sampler" in sys.argv:
+        from mcu_studio.fast_sampler import main as fast_sampler_main
+
+        raise SystemExit(fast_sampler_main())
     if "--self-test" in sys.argv:
         index = sys.argv.index("--self-test")
         report_file = sys.argv[index + 1] if index + 1 < len(sys.argv) else ""

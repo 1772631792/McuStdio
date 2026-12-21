@@ -29,7 +29,7 @@ a = Analysis(
     binaries=[],
     datas=[(icon_png, 'assets')],
     hiddenimports=[
-        'pylink', 'elftools', 'mcu_studio.ai_bridge',
+        'pylink', 'elftools', 'mcu_studio.ai_bridge', 'mcu_studio.fast_sampler',
         'mcp', 'mcp.server', 'mcp.tools', 'mcp.bridge_client', 'mcp.configs', 'mcp.cli',
         'mcu_studio.ui_parts.mcp_dialog',
     ],

@@ -69,7 +69,8 @@ typedef struct {
     uint8_t data[TABLE_DATA_MAX];
 } TableResult;
 
-typedef const char *(*JLinkOpenEx)(void *, void *);
+typedef void (*JLinkLogCallback)(const char *);
+typedef const char *(*JLinkOpenEx)(JLinkLogCallback, JLinkLogCallback);
 typedef int (*JLinkSelectUSB)(int);
 typedef int (*JLinkTifSelect)(int);
 typedef int (*JLinkExecCommand)(const char *, char *, int);
@@ -93,6 +94,20 @@ typedef struct {
 } JLinkDll;
 
 static JLinkDll g_jlink;
+
+/* Never let the SEGGER DLL pop modal error dialogs in the background child. */
+static void jlink_log_callback(const char *message)
+{
+    (void)message;
+}
+
+static void jlink_error_callback(const char *message)
+{
+    if (message != NULL && message[0] != '\0') {
+        fprintf(stderr, "J-Link: %s\n", message);
+        fflush(stderr);
+    }
+}
 
 static uint64_t g_qpc_freq = 0;
 
@@ -159,7 +174,7 @@ static int connect_jlink(const char *device, uint32_t speed_khz)
     const char *open_error;
     g_jlink.close();
     g_jlink.select_usb(0);
-    open_error = g_jlink.open_ex(NULL, NULL);
+    open_error = g_jlink.open_ex(jlink_log_callback, jlink_error_callback);
     if (open_error != NULL) {
         fprintf(stderr, "fast_sampler: J-Link open failed: %s\n", open_error);
         return 0;

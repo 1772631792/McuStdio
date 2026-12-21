@@ -2892,9 +2892,10 @@ class HighSpeedSamplingWorker(QThread):
                 return False
             if self.running and started:
                 self._report_warning(
-                    "高速采样子进程已退出，正在回退重试"
+                    "高速采样子进程已退出，已回退进程内快路径"
                     + (f"：{stderr_text}" if stderr_text else "")
                 )
+                return False
             return started
         except Exception as exc:  # noqa: BLE001
             if not started:

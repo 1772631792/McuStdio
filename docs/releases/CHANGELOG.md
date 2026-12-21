@@ -14,6 +14,8 @@
 - **严格优先波形模式**：采样子进程在目标频率饱和、没有网格空闲余量时不再强制读取表格字段，表格读取只在采样空闲余量中进行，避免高采样率下周期性额外间隔；对应地，高采样饱和期间表格可能暂停更新，降低采样率（如 500/1000 Hz）或使用固件环形缓冲模式时表格仍按空闲刷新。实机 8 kHz 请求严格模式复测 6,733 点/2.2 s：p50≈0.265 ms、p99≈0.462 ms、max≈2.84 ms、≥3 ms=0、表格强制暂停（0 次）；还需表格刷新时可切 500/1000 Hz。
 - **采样子进程优先级提升**：Windows 子进程优先级由 AboveNormal 提升为 HIGH_PRIORITY_CLASS（权限不足时回退 AboveNormal），并固定 `JLINKARM_ReadMem` ctypes 原型减少调用开销；原生 C 整进程改写评估后暂不做（当前直调 ReadMem 已贴近裸调用，Python 开销占比很小，继续受探针单次事务与 Windows 非实时调度限制）。
 - **原生 C 高速采样子进程**：新增 `tools/native_fast_sampler.c` 并编译为 `runtime/fast_sampler.exe`（MinGW x64, -O2）；直接加载 `JLink_x64.dll` 调用 `JLINKARM_SelectUSB/OpenEx/TIF_Select/ExecCommand/SetSpeed/Connect/IsConnected/ReadMem/Close`，QSYS/QPC 高精度时间戳、固定网格节拍、严格波形优先（表格只用空闲余量）；全部缓冲区启动时 malloc/calloc 并检查，所有退出路径统一 cleanup 释放；长度前缀 TCP 二进制帧（'FSMP'，最多512样本/帧），父进程通过 `runtime/fast_sampler.exe` 优先使用，缺失/启动失败回退 Python 子进程。实机 8 kHz 2.2 s：3,111 点 p50≈0.684 ms（当前探针竞争条件），500 Hz 1.5 s p50≈2.000 ms、表格回调 7 次正常。父进程常规采样期间仅处理布局/显式写入时才访问自身 J-Link；表格读取已在子进程。
+- 原生 C 子进程抑制 J-Link 弹窗：`JLINKARM_OpenEx` 现在传入空的日志回调与记录到 stderr 的错误回调，Segger DLL 通信超时不再弹模态窗卡死后台进程；若原生采样子进程异常退出，父进程自动回退进程内快路径并显示警告。
+- 高采样率绘图校验：`_plot_envelope` 按 2 的幂时间列保留首/最小/最大/最后值，测试 30,000 点含 2 ms 尖峰信号，输出时间单调、全局 min/max 与原始一致且尖峰列保留；高采样率波形显示不会漏峰。
 - 文档与测试：更新测试报告与说明，版本升至 2.5.9；数据库结构未变化，V2.5.8 及更早版本配置可直接使用。
 
 ## [2.5.8] - 2026-12-18

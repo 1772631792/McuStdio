@@ -69,5 +69,6 @@ void mcu_hs_capture_isr(volatile mcu_hs_capture_t *cap)
         }
         words[i] = value;
     }
+    MCU_HS_COMPILER_BARRIER();
     cap->write_seq = seq + 1u;
 }

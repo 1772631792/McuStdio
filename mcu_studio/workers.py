@@ -2574,8 +2574,9 @@ class HighSpeedSamplingWorker(QThread):
         wall_anchor = time.time()
         perf_anchor = time.perf_counter()
         last_flush_time = wall_anchor
-        waiter = _DeadlineWaiter(spin_seconds=0.0004)
+        waiter = _DeadlineWaiter(spin_seconds=0.0015)
         rate_window_start = time.perf_counter()
+        next_deadline = rate_window_start
         rate_rounds = 0
         next_table_due = time.perf_counter()
         next_table_check = time.perf_counter()
@@ -2677,12 +2678,18 @@ class HighSpeedSamplingWorker(QThread):
                         )
                     rate_rounds = 0
                     rate_window_start = mono_now
-                # Pace only when the requested period is longer than the read.
+                # Fixed grid pacing: keep long-term requested rate exact even
+                # when an occasional scheduling hiccup delays one cycle.
                 target_interval = self._target_interval
                 if target_interval > 0.0:
-                    deadline = cycle_start + target_interval
-                    if time.perf_counter() < deadline:
-                        waiter.wait_until(deadline, should_stop=lambda: not self.running)
+                    next_deadline += target_interval
+                    now = time.perf_counter()
+                    if next_deadline > now:
+                        waiter.wait_until(next_deadline, should_stop=lambda: not self.running)
+                    elif now - next_deadline > target_interval:
+                        # Requested rate exceeds probe throughput: run at max,
+                        # do not accumulate catch-up debt.
+                        next_deadline = now
         finally:
             waiter.close()
         return True

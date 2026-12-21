@@ -2471,6 +2471,32 @@ class ElfDatabase:
         return records
 
 
+def build_merged_csv_rows(snapshots):
+    """Build a wide CSV table: ``time_ms`` plus one column per variable.
+
+    ``snapshots`` uses the export dialog format
+    ``[(channel_index, variable_path, [(time_ms, value), ...]), ...]``.
+    Timestamps are rounded to 6 decimals (same as the single-variable merge)
+    and a timestamp missing a variable's value leaves that cell empty.
+    """
+    series = []
+    used_names = set()
+    for channel, path, rows in snapshots:
+        name = path
+        if name in used_names:
+            name = f"{path} (CH{channel + 1})"
+        used_names.add(name)
+        series.append((name, {round(float(t), 6): float(value) for t, value in rows}))
+    timeline = sorted({stamp for _name, mapping in series for stamp in mapping})
+    header = ["time_ms", *[name for name, _mapping in series]]
+    table = [
+        [stamp, *[mapping.get(stamp, "") for _name, mapping in series]]
+        for stamp in timeline
+    ]
+    return header, table
+
+
+
 class ProjectConfig:
     def __init__(self):
         self.elf_path = ""

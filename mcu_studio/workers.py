@@ -9,6 +9,8 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import csv
+import heapq
 import threading
 import time
 from collections import OrderedDict, deque
@@ -27,6 +29,7 @@ from .core import (
     decode_sample_value,
     elf_flash_segments,
     flash_boost_speed_khz,
+    build_merged_csv_rows,
     infer_scalar_from_type_name,
     jlink_connect_speed_khz,
     jlink_dll_path,
@@ -590,6 +593,10 @@ class ElfFlashWorker(QThread):
                         # J-Link Commander 'r' resets and halts; 'g' resumes.
                         script.write("r\n")
                         script.write("g\n")
+                    else:
+                        # loadfile/flash loader can resume or alter the core;
+                        # keep the target halted without issuing a reset.
+                        script.write("h\n")
                     script.write("qc\n")
                 creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                 process_env = os.environ.copy()
@@ -654,7 +661,7 @@ class ElfFlashWorker(QThread):
                     message = (
                         f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
                         if self.reset_after_flash else
-                        f"ELF / AXF 已烧录并校验完成（未复位目标）：\n{self.elf_path}"
+                        f"ELF / AXF 已烧录并校验完成（未复位目标，CPU 已暂停）：\n{self.elf_path}"
                     )
                     reduced = re.search(
                         r"Reduced speed from (\d+)\s*kHz to (\d+)\s*kHz",
@@ -703,6 +710,14 @@ class ElfFlashWorker(QThread):
                     link.restart()
                 except Exception as exc:
                     message += f"\n\n启动目标运行失败：{exc}"
+            elif link is not None and not skipped and not self.reset_after_flash:
+                # Re-opening the J-Link session can resume a halted core; when
+                # the user disabled post-flash reset keep it safely halted
+                # instead of running from the flash-loader state.
+                try:
+                    link.halt()
+                except Exception:
+                    pass
             self.finished_signal.emit(success, message, link)
 
 
@@ -1585,6 +1600,196 @@ class HistoryQueryWorker(QThread):
         self.result_ready.emit(self.request_id, data, error)
 
 
+class CsvExportPrepareWorker(QThread):
+    """Collect memory + SQLite samples for CSV export without blocking the GUI."""
+
+    ready_signal = pyqtSignal(object, str)
+
+    def __init__(self, database_path, profile_id, session_id, memory_snapshots, parent=None):
+        super().__init__(parent)
+        self.database_path = str(database_path)
+        self.profile_id = int(profile_id)
+        self.session_id = str(session_id or "")
+        self.memory_snapshots = list(memory_snapshots or [])
+
+    def run(self):
+        connection = None
+        try:
+            connection = sqlite3.connect(self.database_path, timeout=10.0)
+            cursor = connection.cursor()
+            prepared = []
+            for channel, path, memory_rows in self.memory_snapshots:
+                def fetch_rows(session_value):
+                    cursor.execute(
+                        "SELECT time_ms, value FROM sample_history "
+                        "WHERE profile_id=? AND session_id=? AND variable=? "
+                        "ORDER BY time_ms, id",
+                        (self.profile_id, session_value, path),
+                    )
+                    rows = []
+                    while True:
+                        chunk = cursor.fetchmany(4096)
+                        if not chunk:
+                            break
+                        rows.extend(chunk)
+                        time.sleep(0.001)
+                    return rows
+
+                database_rows = []
+                if self.session_id:
+                    database_rows = fetch_rows(self.session_id)
+                if not database_rows and not memory_rows:
+                    row = cursor.execute(
+                        "SELECT session_id FROM sample_history "
+                        "WHERE profile_id=? AND variable=? ORDER BY id DESC LIMIT 1",
+                        (self.profile_id, path),
+                    ).fetchone()
+                    if row is not None:
+                        database_rows = fetch_rows(row[0])
+                memory_rows = sorted(
+                    ((float(t_value), float(v_value)) for t_value, v_value in memory_rows),
+                    key=lambda item: item[0],
+                )
+                merged_rows = []
+                db_index = memory_index = 0
+                pending_stamp = None
+                pending_value = None
+                iteration = 0
+                db_count = len(database_rows)
+                memory_count = len(memory_rows)
+                while db_index < db_count or memory_index < memory_count:
+                    if memory_index >= memory_count or (
+                        db_index < db_count
+                        and float(database_rows[db_index][0]) <= float(memory_rows[memory_index][0])
+                    ):
+                        stamp_value, data_value = database_rows[db_index]
+                        db_index += 1
+                    else:
+                        stamp_value, data_value = memory_rows[memory_index]
+                        memory_index += 1
+                    iteration += 1
+                    if iteration % 8192 == 0:
+                        time.sleep(0.001)
+                    rounded_stamp = round(float(stamp_value), 6)
+                    rounded_value = float(data_value)
+                    if pending_stamp is not None and rounded_stamp == pending_stamp:
+                        pending_value = rounded_value
+                        continue
+                    if pending_stamp is not None:
+                        merged_rows.append((pending_stamp, pending_value))
+                    pending_stamp = rounded_stamp
+                    pending_value = rounded_value
+                if pending_stamp is not None:
+                    merged_rows.append((pending_stamp, pending_value))
+                prepared.append((channel, path, merged_rows))
+            self.ready_signal.emit(prepared, "")
+        except Exception as exc:  # noqa: BLE001
+            self.ready_signal.emit(None, str(exc))
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+
+class CsvExportWriteWorker(QThread):
+    """Build merged CSV rows and write the file off the GUI thread."""
+
+    finished_signal = pyqtSignal(bool, str, object)
+
+    def __init__(self, snapshots, export_all, selected_index, filename, parent=None):
+        super().__init__(parent)
+        self.snapshots = list(snapshots or [])
+        self.export_all = bool(export_all)
+        self.selected_index = int(selected_index or 0)
+        self.filename = str(filename)
+
+    def run(self):
+        filename = self.filename
+        try:
+            if not filename.lower().endswith(".csv"):
+                filename += ".csv"
+            if self.export_all:
+                names = []
+                used_names = set()
+                series_rows = []
+                for channel, path, rows in self.snapshots:
+                    name = path
+                    if name in used_names:
+                        name = f"{path} (CH{channel + 1})"
+                    used_names.add(name)
+                    names.append(name)
+                    series_rows.append(rows)
+                heap = []
+                for series_index, rows in enumerate(series_rows):
+                    if rows:
+                        heapq.heappush(
+                            heap,
+                            (float(rows[0][0]), series_index, 0),
+                        )
+                if not heap:
+                    self.finished_signal.emit(False, "暂无采样数据。", {"empty": True})
+                    return
+                header = ["time_ms", *names]
+                line_count = 0
+                with open(filename, "w", newline="", encoding="utf-8-sig") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    chunk = []
+                    while heap:
+                        stamp = heap[0][0]
+                        row_values = {}
+                        while heap and heap[0][0] == stamp:
+                            _, series_index, row_index = heapq.heappop(heap)
+                            rows = series_rows[series_index]
+                            row_values[series_index] = rows[row_index][1]
+                            next_index = row_index + 1
+                            if next_index < len(rows):
+                                heapq.heappush(
+                                    heap,
+                                    (float(rows[next_index][0]), series_index, next_index),
+                                )
+                        chunk.append([
+                            stamp,
+                            *[row_values.get(si, "") for si in range(len(series_rows))],
+                        ])
+                        line_count += 1
+                        if len(chunk) >= 1000:
+                            writer.writerows(chunk)
+                            chunk = []
+                            stream.flush()
+                            time.sleep(0.001)
+                    if chunk:
+                        writer.writerows(chunk)
+                        stream.flush()
+                time.sleep(0.001)
+            else:
+                if not 0 <= self.selected_index < len(self.snapshots):
+                    raise ValueError("选择的变量不存在")
+                _channel, variable, rows = self.snapshots[self.selected_index]
+                if not rows:
+                    self.finished_signal.emit(False, "暂无采样数据。", {"empty": True})
+                    return
+                header = ["time_ms", variable]
+                with open(filename, "w", newline="", encoding="utf-8-sig") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    for offset in range(0, len(rows), 2000):
+                        writer.writerows(rows[offset:offset + 2000])
+                        stream.flush()
+                        time.sleep(0.001)
+                line_count = len(rows)
+            self.finished_signal.emit(True, "", {
+                "filename": filename,
+                "lines": line_count,
+                "variables": len(self.snapshots),
+                "export_all": self.export_all,
+            })
+        except (OSError, csv.Error, ValueError) as exc:
+            self.finished_signal.emit(False, str(exc), {"filename": filename})
+
+
 class HighSpeedSamplingWorker(QThread):
     data_received = pyqtSignal(list)
     table_signal = pyqtSignal(dict, object)
@@ -1939,41 +2144,48 @@ class HighSpeedSamplingWorker(QThread):
         return max(0.02, min(0.25, effective * 8.0))
 
     def _record_cycle(self, duration_s, now_mono):
-        """Adapt the effective sample period to the measured read cost."""
+        """Adapt the effective sample period using robust read cost.
+
+        Use the 80th percentile of recent cycle durations so a single USB /
+        debug-probe latency spike cannot force a large multi-second backoff,
+        then recover directly to the cost-derived period after a short stable
+        window.
+        """
         if self._target_interval <= 0.0:
             return
         self._recent_durations.append(max(0.0, float(duration_s)))
         self._consecutive_successes += 1
         count = len(self._recent_durations)
-        if count < 4:
+        if count < 8:
             return
-        average = sum(self._recent_durations) / count
+        ordered = sorted(self._recent_durations)
+        index = min(count - 1, max(0, int(math.ceil(count * 0.7)) - 1))
+        cost = ordered[index]
         target = self._target_interval
-        effective = self._effective_interval
         threshold = 0.85
+        required = math.ceil(cost / threshold * 1000.0) / 1000.0
+        desired = min(10.0, max(target, required))
+        effective = self._effective_interval
         if self._pacing_warmup:
-            required = math.ceil(average / threshold * 1000.0) / 1000.0
-            self._effective_interval = min(10.0, max(target, effective, required))
+            self._effective_interval = desired
             self._pacing_warmup = False
             self._consecutive_successes = 0
+            self._last_backoff_at = now_mono
             return
-        if average > effective * threshold:
-            required = math.ceil(average / threshold * 1000.0) / 1000.0
-            next_interval = min(
-                10.0,
-                max(effective + 0.005, required, round(effective * 1.25, 3)),
-            )
+        if desired > effective * 1.05:
+            next_interval = min(10.0, max(effective * 1.08, desired))
             if next_interval > effective:
                 self._effective_interval = next_interval
                 self._consecutive_successes = 0
                 self._last_backoff_at = now_mono
-        elif (self._consecutive_successes >= 32
-              and now_mono - self._last_backoff_at >= 2.0
-              and effective > target):
-            step = max(target, round(effective * 0.85, 3))
-            if average <= step * threshold:
-                self._effective_interval = step
-                self._consecutive_successes = 0
+        elif (
+            effective > desired * 1.05
+            and self._consecutive_successes >= 12
+            and now_mono - self._last_backoff_at >= 0.35
+        ):
+            self._effective_interval = max(target, desired)
+            self._consecutive_successes = 0
+            self._last_backoff_at = now_mono
 
     def _report_warning(self, message):
         if not self.running or not message:

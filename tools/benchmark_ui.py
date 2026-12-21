@@ -123,6 +123,7 @@ def main():
     parser.add_argument("--json", default="")
     parser.add_argument("--db", default=str(ROOT / "live_watch_history.db"))
     parser.add_argument("--seconds", type=float, default=4.0)
+    parser.add_argument("--rows", type=int, default=200_000)
     args = parser.parse_args()
 
     report = {
@@ -541,10 +542,7 @@ def main():
             worker.pacing_signal.connect(lambda t, e: pacing.append((t, e)))
             started = time.perf_counter()
             worker.start()
-            deadline = started + seconds
-            while time.perf_counter() < deadline:
-                app.processEvents()
-                time.sleep(0.005)
+            event_loop_for(app, seconds)
             elapsed = time.perf_counter() - started
             worker.stop()
             worker.wait(1000)
@@ -581,10 +579,7 @@ def main():
             table_worker.set_table_requests([((address, 4), address, 4)], 0.2)
             started = time.perf_counter()
             table_worker.start()
-            deadline = started + 3.1
-            while time.perf_counter() < deadline:
-                app.processEvents()
-                time.sleep(0.005)
+            event_loop_for(app, 3.1)
             table_worker.stop()
             table_worker.wait(1000)
             app.processEvents()
@@ -603,7 +598,7 @@ def main():
         pass
 
     history = window.db
-    rows_target = 200_000
+    rows_target = max(1000, int(args.rows))
     time_ms_rows = []
     variables = list(window.ch_paths[:2]) or ["g_cnt_val", "g_cnt_A"]
     values = {}
@@ -649,44 +644,66 @@ def main():
         record_check("历史数据准备", False, str(exc))
 
     # Export dialog preparation (cancel before file write) & full CSV export.
+    # export_variable_csv now runs SQLite preparation and CSV writing in
+    # background QThreads; measure UI call return, total time and heartbeat.
     export_path = os.path.join(temp_dir, "benchmark_export.csv")
     original_qdialog_exec = workspace_mod.QDialog.exec
     original_filedialog = workspace_mod.QFileDialog.getSaveFileName
     original_info = workspace_mod.QMessageBox.information
     original_warning = workspace_mod.QMessageBox.warning
 
-    export_result = {"completed": False}
+    workspace_mod.QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (export_path, "CSV 文件 (*.csv)")
+    )
+    workspace_mod.QMessageBox.information = staticmethod(
+        lambda *a, **k: workspace_mod.QMessageBox.StandardButton.Ok
+    )
+    workspace_mod.QMessageBox.warning = staticmethod(
+        lambda *a, **k: workspace_mod.QMessageBox.StandardButton.Ok
+    )
 
-    def run_export(accepted):
-        workspace_mod.QDialog.exec = (
-            (lambda self: workspace_mod.QDialog.DialogCode.Accepted)
-            if accepted else (lambda self: workspace_mod.QDialog.DialogCode.Rejected)
+    def wait_export_idle(timeout=20.0):
+        return wait_until(
+            app,
+            lambda: not getattr(window, "_csv_export_busy", False)
+            and getattr(window, "_csv_export_prepare_worker", None) is None
+            and getattr(window, "_csv_export_worker", None) is None,
+            timeout=timeout,
+            step=0.005,
         )
-        workspace_mod.QFileDialog.getSaveFileName = staticmethod(
-            lambda *a, **k: (export_path, "CSV 文件 (*.csv)")
-        )
-        workspace_mod.QMessageBox.information = staticmethod(
-            lambda *a, **k: workspace_mod.QMessageBox.StandardButton.Ok
-        )
-        workspace_mod.QMessageBox.warning = staticmethod(
-            lambda *a, **k: workspace_mod.QMessageBox.StandardButton.Ok
-        )
+
+    try:
+        # Cancel after preparation: UI call returns immediately, background
+        # preparation finishes without creating a file.
+        workspace_mod.QDialog.exec = lambda self: workspace_mod.QDialog.DialogCode.Rejected
         heartbeat = Heartbeat(app, 5)
         heartbeat.start()
         t0 = time.perf_counter()
         window.export_variable_csv()
-        duration = (time.perf_counter() - t0) * 1000.0
-        app.processEvents()
-        hb = heartbeat.stop()
-        return duration, hb
-
-    try:
-        prep_ms, prep_hb = run_export(False)
-        report["history_operations"]["csv_export_prepare_cancel_ms"] = round(prep_ms, 1)
+        call_return_ms = (time.perf_counter() - t0) * 1000.0
+        finished = wait_export_idle()
+        prep_ms = (time.perf_counter() - t0) * 1000.0
+        prep_hb = heartbeat.stop()
+        report["history_operations"]["csv_export_prepare_cancel_call_ms"] = round(call_return_ms, 2)
+        report["history_operations"]["csv_export_prepare_cancel_total_ms"] = round(prep_ms, 1)
         report["history_operations"]["csv_export_prepare_cancel_ui"] = prep_hb
-        full_ms, full_hb = run_export(True)
-        report["history_operations"]["csv_export_full_ms"] = round(full_ms, 1)
-        report["history_operations"]["csv_export_full_ui"] = full_hb
+        report["history_operations"]["csv_export_prepare_cancel_finished"] = bool(finished)
+
+        # Full export: dialog auto-accepts, file dialog returns temp path,
+        # worker writes CSV in background.
+        workspace_mod.QDialog.exec = lambda self: workspace_mod.QDialog.DialogCode.Accepted
+        if os.path.isfile(export_path):
+            os.remove(export_path)
+        heartbeat = Heartbeat(app, 5)
+        heartbeat.start()
+        t0 = time.perf_counter()
+        window.export_variable_csv()
+        full_call_return_ms = (time.perf_counter() - t0) * 1000.0
+        finished_full = wait_export_idle()
+        wait_until(app, lambda: os.path.isfile(export_path), timeout=2.0, step=0.01)
+        full_ms = (time.perf_counter() - t0) * 1000.0
+        full_hb = heartbeat.stop()
+        export_result = {"completed": False}
         if os.path.isfile(export_path):
             with open(export_path, "r", encoding="utf-8-sig", errors="replace") as stream:
                 line_count = sum(1 for _ in stream)
@@ -695,17 +712,26 @@ def main():
                 "file_size_bytes": os.path.getsize(export_path),
                 "lines": line_count,
             }
+        report["history_operations"]["csv_export_full_call_ms"] = round(full_call_return_ms, 2)
+        report["history_operations"]["csv_export_full_total_ms"] = round(full_ms, 1)
+        report["history_operations"]["csv_export_full_ui"] = full_hb
+        report["history_operations"]["csv_export_full_finished"] = bool(finished_full)
         report["history_operations"]["csv_file"] = export_result
         record_check(
-            "CSV 导出（合并历史+内存，含弹窗准备与写盘）",
-            export_result.get("completed") and export_result.get("lines", 0) > 1,
-            f"准备到弹窗 {prep_ms:.1f} ms；完整导出 {full_ms:.1f} ms；"
+            "CSV 后台导出（不阻塞 UI）",
+            export_result.get("completed")
+            and export_result.get("lines", 0) > 1
+            and call_return_ms < 250.0
+            and full_call_return_ms < 250.0,
+            f"准备阶段调用返回 {call_return_ms:.1f} ms / 总耗时 {prep_ms:.1f} ms；"
+            f"完整导出调用返回 {full_call_return_ms:.1f} ms / 总耗时 {full_ms:.1f} ms；"
+            f"最大 UI 间隔 {full_hb['max_ms']:.1f} ms；"
             f"文件 {export_result.get('file_size_bytes', 0) / 1024:.0f} KB / "
             f"{export_result.get('lines', 0)} 行",
             full_ms,
         )
     except Exception as exc:  # noqa: BLE001
-        record_check("CSV 导出", False, str(exc))
+        record_check("CSV 后台导出", False, str(exc))
     finally:
         workspace_mod.QDialog.exec = original_qdialog_exec
         workspace_mod.QFileDialog.getSaveFileName = original_filedialog

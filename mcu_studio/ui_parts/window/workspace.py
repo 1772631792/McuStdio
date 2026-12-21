@@ -5,6 +5,8 @@ from ..common import (
     QFileDialog,
     QFormLayout,
     HistoryClearWorker,
+    CsvExportPrepareWorker,
+    CsvExportWriteWorker,
     QHBoxLayout,
     QLabel,
     QMutexLocker,
@@ -20,6 +22,7 @@ from ..common import (
     re,
     scalar_size,
     time,
+    build_merged_csv_rows,
 )
 from ..widgets import (
     QCheckBox,
@@ -31,29 +34,6 @@ from ..widgets import (
 _HISTORY_CLEAR_WORKERS = set()
 
 
-def build_merged_csv_rows(snapshots):
-    """Build a wide CSV table: ``time_ms`` plus one column per variable.
-
-    ``snapshots`` uses the export dialog format
-    ``[(channel_index, variable_path, [(time_ms, value), ...]), ...]``.
-    Timestamps are rounded to 6 decimals (same as the single-variable merge)
-    and a timestamp missing a variable's value leaves that cell empty.
-    """
-    series = []
-    used_names = set()
-    for channel, path, rows in snapshots:
-        name = path
-        if name in used_names:
-            name = f"{path} (CH{channel + 1})"
-        used_names.add(name)
-        series.append((name, {round(float(t), 6): float(value) for t, value in rows}))
-    timeline = sorted({stamp for _name, mapping in series for stamp in mapping})
-    header = ["time_ms", *[name for name, _mapping in series]]
-    table = [
-        [stamp, *[mapping.get(stamp, "") for _name, mapping in series]]
-        for stamp in timeline
-    ]
-    return header, table
 
 
 class _WindowWorkspaceMixin:
@@ -527,9 +507,14 @@ class _WindowWorkspaceMixin:
         return removed
 
     def export_variable_csv(self, preferred_path=None):
-        # Copy paired samples under the existing lock; dialogs and disk I/O never hold it.
+        if getattr(self, "_csv_export_prepare_worker", None) is not None or getattr(
+            self, "_csv_export_worker", None
+        ) is not None:
+            return
+        # Copy paired memory samples under the existing lock; SQLite queries
+        # and CSV building/writing happen in background workers.
         with QMutexLocker(self.buffer_mutex):
-            snapshots = [
+            memory_snapshots = [
                 (
                     next((plot_idx for plot_idx, paths in enumerate(self.plot_active_paths) if path in paths), 0),
                     path,
@@ -537,19 +522,48 @@ class _WindowWorkspaceMixin:
                 )
                 for i, path in enumerate(self.ch_paths) if path
             ]
-        merged_snapshots = []
-        for channel, path, memory_rows in snapshots:
-            database_rows = self.db.get_sample_history(path, self.history_session_id)
-            if not database_rows and not memory_rows:
-                database_rows = self.db.get_sample_history(path)
-            merged = {round(float(t), 6): float(value) for t, value in database_rows}
-            merged.update({round(float(t), 6): float(value) for t, value in memory_rows})
-            merged_snapshots.append((channel, path, sorted(merged.items())))
-        snapshots = merged_snapshots
-        if not snapshots:
+        if not memory_snapshots:
             QMessageBox.information(self, "导出 CSV", "请先将变量绑定到监视通道并开始采样。")
             return
+        self._csv_export_busy = True
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText("正在准备导出数据（后台）…")
+        worker = CsvExportPrepareWorker(
+            self.db.path, self.db.active_profile_id, self.history_session_id,
+            memory_snapshots, self,
+        )
+        self._csv_export_prepare_worker = worker
 
+        def ready(snapshots, error, target_path=preferred_path, source=worker):
+            if getattr(self, "_csv_export_prepare_worker", None) is source:
+                self._csv_export_prepare_worker = None
+            try:
+                source.deleteLater()
+            except RuntimeError:
+                pass
+            if error:
+                self._csv_export_busy = False
+                if hasattr(self, "lbl_status_text"):
+                    self.lbl_status_text.setText("CSV 导出准备失败")
+                QMessageBox.warning(self, "导出 CSV 失败", str(error))
+                return
+            try:
+                self._show_csv_export_dialog(snapshots, target_path)
+            except Exception as exc:  # noqa: BLE001
+                self._csv_export_busy = False
+                QMessageBox.warning(self, "导出 CSV 失败", str(exc))
+
+        worker.ready_signal.connect(ready)
+        worker.start()
+
+    def _show_csv_export_dialog(self, snapshots, preferred_path=None):
+        snapshots = list(snapshots or [])
+        if not snapshots:
+            self._csv_export_busy = False
+            QMessageBox.information(self, "导出 CSV", "请先将变量绑定到监视通道并开始采样。")
+            return
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText("请选择导出范围")
         dialog = QDialog(self)
         dialog.setWindowTitle("导出变量数据")
         dialog.setMinimumWidth(460)
@@ -577,7 +591,7 @@ class _WindowWorkspaceMixin:
             "勾选后第一列为 time_ms，其后每列对应一个绑定变量；同一时间戳只写一行，缺失值留空。"
         )
         layout.addWidget(export_all)
-        note = QLabel("导出合并 SQLite 历史与当前内存尾部，包含相对时间（ms）和变量值。\n实时采样和后台历史写入会继续运行。")
+        note = QLabel("导出合并 SQLite 历史与当前内存尾部，包含相对时间（ms）和变量值。\n导出在后台线程执行，实时采样和界面操作会继续运行。")
         note.setWordWrap(True)
         layout.addWidget(note)
         actions = QHBoxLayout()
@@ -588,8 +602,6 @@ class _WindowWorkspaceMixin:
         actions.addWidget(cancel)
         actions.addWidget(save)
         layout.addLayout(actions)
-        cancel.clicked.connect(dialog.reject)
-        save.clicked.connect(dialog.accept)
 
         def update_details(index):
             if export_all.isChecked():
@@ -609,50 +621,58 @@ class _WindowWorkspaceMixin:
         selector.currentIndexChanged.connect(update_details)
         export_all.toggled.connect(lambda _checked: update_details(selector.currentIndex()))
         update_details(0)
+        cancel.clicked.connect(dialog.reject)
+        save.clicked.connect(dialog.accept)
+
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            self._csv_export_busy = False
             return
-        if export_all.isChecked():
-            header, table = build_merged_csv_rows(snapshots)
-            if not table:
-                QMessageBox.information(self, "导出 CSV", "暂无采样数据。")
-                return
+        export_all_checked = export_all.isChecked()
+        selected_index = 0 if export_all_checked else selector.currentIndex()
+        if export_all_checked:
             filename, _ = QFileDialog.getSaveFileName(
                 self, "保存 CSV", f"all_variables_{time.strftime('%Y%m%d_%H%M%S')}.csv",
                 "CSV 文件 (*.csv)"
             )
-            if not filename:
-                return
-            if not filename.lower().endswith('.csv'):
-                filename += '.csv'
-            try:
-                with open(filename, 'w', newline='', encoding='utf-8-sig') as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(header)
-                    writer.writerows(table)
-            except (OSError, csv.Error) as exc:
-                QMessageBox.warning(self, "导出失败", f"无法保存 CSV 文件：\n{exc}")
-                return
-            QMessageBox.information(
-                self, "导出完成",
-                f"已导出 {len(snapshots)} 个变量、{len(table):,} 个时间点。\n{filename}"
+        else:
+            channel, variable, rows = snapshots[selected_index]
+            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', variable)[:100]
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "保存 CSV", f"CH{channel + 1}_{safe_name}_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+                "CSV 文件 (*.csv)"
             )
-            return
-        channel, variable, rows = snapshots[selector.currentIndex()]
-        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', variable)[:100]
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "保存 CSV", f"CH{channel + 1}_{safe_name}_{time.strftime('%Y%m%d_%H%M%S')}.csv",
-            "CSV 文件 (*.csv)"
-        )
         if not filename:
+            self._csv_export_busy = False
             return
-        if not filename.lower().endswith('.csv'):
-            filename += '.csv'
-        try:
-            with open(filename, 'w', newline='', encoding='utf-8-sig') as stream:
-                writer = csv.writer(stream)
-                writer.writerow(['time_ms', variable])
-                writer.writerows(rows)
-        except (OSError, csv.Error) as exc:
-            QMessageBox.warning(self, "导出失败", f"无法保存 CSV 文件：\n{exc}")
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText("正在后台导出 CSV…")
+        worker = CsvExportWriteWorker(
+            snapshots, export_all_checked, selected_index, filename, self
+        )
+        self._csv_export_worker = worker
+        worker.finished_signal.connect(self._finish_csv_export)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _finish_csv_export(self, success, message, stats):
+        self._csv_export_worker = None
+        self._csv_export_busy = False
+        stats = stats if isinstance(stats, dict) else {}
+        if stats.get("empty"):
+            QMessageBox.information(self, "导出 CSV", message or "暂无采样数据。")
             return
-        QMessageBox.information(self, "导出完成", f"已导出 {len(rows):,} 个采样点。\n{filename}")
+        if not success:
+            if hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setText("CSV 导出失败")
+            QMessageBox.warning(self, "导出失败", f"无法保存 CSV 文件：\n{message}")
+            return
+        filename = stats.get("filename", "")
+        lines = int(stats.get("lines", 0) or 0)
+        variables = int(stats.get("variables", 0) or 0)
+        if stats.get("export_all"):
+            text = f"已导出 {variables} 个变量、{lines:,} 个时间点。\n{filename}"
+        else:
+            text = f"已导出 {lines:,} 个采样点。\n{filename}"
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText("CSV 导出完成")
+        QMessageBox.information(self, "导出完成", text)

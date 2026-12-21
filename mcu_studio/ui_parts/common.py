@@ -44,6 +44,7 @@ from ..core import (
     SampleBuffer,
     connect_openocd_tcl,
     decode_cpuid,
+    build_merged_csv_rows,
     default_openocd_executable,
     discover_jlink_directories,
     discover_openocd_executables,
@@ -65,6 +66,7 @@ from ..core import (
     validate_openocd_config,
 )
 from ..workers import (BackendCloseWorker, BackendReconnectWorker, DebuggerDiscoveryWorker,
+                      CsvExportPrepareWorker, CsvExportWriteWorker,
                       ElfFlashWorker, ElfParseWorker, HistoryClearWorker, HistoryQueryWorker,
                       HighSpeedSamplingWorker, LowSpeedReadWorker, OpenOcdFlashWorker,
                       SampleHistoryWriter, VariableWriteWorker)

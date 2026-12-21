@@ -30,12 +30,13 @@
 
 ## V2.5.8 重点更新
 
-- **原生 J-Link 读取优化与烧录复位选项**：合并相邻可读段、跨段合并窗口 128 B / 单块 1024 B 并缓存读取计划，16 路分散变量实测约 143→496 Hz；登录页新增“烧录后复位并运行 MCU”（默认勾选），可关闭以烧录校验后不复位目标。
+- **原生 J-Link 读取优化与烧录复位选项**：合并相邻可读段、跨段合并窗口 128 B / 单块 1024 B 并缓存读取计划，16 路分散变量 200 Hz 稳定，1 kHz 目标自适应稳定在约 333 Hz（轻负载短时约 495 Hz）；登录页新增“烧录后复位并运行 MCU”（默认勾选），取消后烧录校验完成不复位并保持暂停；实物 J-Link 已验证复位运行、不复位暂停与同固件跳过。
+- **界面/导出性能与测试**：变量表固定 5 Hz 刷新，波形独立高速采样；CSV 导出改为后台准备/流式写盘，百万行历史导出调用约 1–2 ms 返回；`clear_saved_history` 后台清空并压缩数据库；新增 `tools/benchmark_ui.py`、`tools/hw_flash_smoke.py` 与 [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)。
 - **ELF 变量提取更稳**：以 ELF 符号表为主、DWARF 补类型，支持 `static volatile` 本地变量、编译器重命名符号（`name.4` / `_ZL...`）、DWARF5 `DW_OP_addrx`、按 `DW_AT_decl_file` 归属源文件与重名区分；新增解析预算/诊断、函数符号表与地址行表查询；无 DWARF 位置时按地址/名称回退并按符号大小推断基础类型。
 - **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；多态对象指针可按虚表/RTTI 识别实际动态类型，位域、指针和容器展开均为只读，不影响原有写入保护。
 - **多层指针与 STL 运行期展开**：指针可逐层展开链式结构（如 `ptr->next->next`），每层读取后复验描述符，指针变化自动丢弃旧值并重试；STL 容器/智能指针右键“展开容器/对象内容（只读）”，由采样 worker 在后台按预算缓存布局（链表/红黑树/哈希链/deque 等），结构变化时自动复验重建，叶子值继续走批量读取，带超时、循环引用、地址范围和行数上限保护。
 - **烧录自动提速与降速回退**：OpenOCD 按探针类型尝试提高烧录时钟（ST-Link 24 MHz / J-Link 15 MHz / CMSIS-DAP 10 MHz，或使用已配置的适配器速度），CPUID 校验通过后高速烧录；提速失败自动恢复基础速度重烧。J-Link 原生烧录同样先尝试高速档，失败自动回到正常速度重试并提示降速结果。
-- **上一版 V2.5.7 内容**：内置带 scatter 读取补丁的 OpenOCD 与批量读取计划、统一采样会话（20 Hz 表刷新、周期预算/截止时间护栏）、可写 RAM 校验与固件指纹确认、相同固件跳过擦写、只读指针/复杂对象显示、波形重构与历史回看、AI/MCP 接入与原生标题栏主题等，详见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)。
+- **上一版 V2.5.7 内容**：内置带 scatter 读取补丁的 OpenOCD 与批量读取计划、统一采样会话（5 Hz 表刷新、周期预算/截止时间护栏）、可写 RAM 校验与固件指纹确认、相同固件跳过擦写、只读指针/复杂对象显示、波形重构与历史回看、AI/MCP 接入与原生标题栏主题等，详见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)。
 - 数据库结构未变化，V2.5.7 及更早版本保存的配置数据库可直接使用。
 
 完整版本变化见 [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)和[更新记录](docs/releases/CHANGELOG.md)。
@@ -505,6 +506,7 @@ McuStdio/
 - [AI 协作入口](docs/6-AI协作入口.md)
 - [AI 代码地图](docs/7-AI代码地图.md)
 - [AI 接入（HTTP + MCP）](docs/8-AI接入与MCP.md)
+- [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)
 - [MCP 目录与手动接入说明](mcp/README.md)
 - [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)
 - [V2.5.7 发布说明](docs/releases/RELEASE_NOTES_V2.5.7.md)

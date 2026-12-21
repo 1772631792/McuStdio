@@ -67,6 +67,7 @@ class _WindowElfMixin:
             synchronize_elf=synchronize_elf,
             remove_missing=synchronize_elf,
         )
+        self._refresh_hs_capture_ui()
         self.restore_workspace_state()
         self.workspace_restore_in_progress = False
         self.initial_workspace_loaded = True
@@ -129,6 +130,7 @@ class _WindowElfMixin:
             self._runtime_items = {}
             self._last_good_table_values = {}
 
+            self._refresh_hs_capture_ui()
             self._reset_inline_slider_widgets()
             for tree in self.debug_trees.values():
                 tree.clear()

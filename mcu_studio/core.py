@@ -2509,6 +2509,7 @@ class ProjectConfig:
         self.jlink_connect_device = "Cortex-M0+"
         self.adapter_speed_khz = 0
         self.reset_after_flash = True
+        self.hs_capture_enabled = False
         self.openocd_host = "127.0.0.1"
         self.tcl_port = 6666
         self.show_log_window = False  

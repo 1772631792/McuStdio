@@ -10,7 +10,9 @@ import sqlite3
 import subprocess
 import tempfile
 import csv
+import ctypes
 import heapq
+import struct
 import threading
 import time
 from collections import OrderedDict, deque
@@ -2485,6 +2487,434 @@ class HighSpeedSamplingWorker(QThread):
             return decode_openocd_read_units(units, unit_results, groups)
         return decode_openocd_read_units(units, {}, groups)
 
+    HS_CAPTURE_SYMBOL = "mcu_hs_capture"
+    HS_CAPTURE_MAGIC = 0x4D485343
+    HS_CAPTURE_HEADER_WORDS = 20
+
+    @staticmethod
+    def _jlink_direct_readmem(link):
+        dll = getattr(link, "_dll", None) if link is not None else None
+        reader = getattr(dll, "JLINKARM_ReadMem", None) if dll is not None else None
+        return reader if callable(reader) else None
+
+    def _build_jlink_fast_blocks(self, channels):
+        """Pre-compile contiguous ReadMem blocks and per-channel decoders."""
+        plan_channels = [
+            {"ch_idx": ch["ch_idx"], "addr": ch["addr"], "width": ch["width"]}
+            for ch in channels
+        ]
+        blocks = build_contiguous_read_blocks(
+            plan_channels,
+            max_bytes=1024,
+            max_gap=128 if self._readable_ranges else 0,
+            allowed_ranges=self._readable_ranges,
+        )
+        by_idx = {int(ch["ch_idx"]): ch for ch in channels}
+        formats = {
+            (True, 4): "<f",
+            (True, 8): "<d",
+            (False, 1): None,
+            (False, 2): None,
+            (False, 4): None,
+            (False, 8): None,
+        }
+        specs = []
+        for block_start, block_size, members in blocks:
+            buffer = ctypes.create_string_buffer(int(block_size))
+            decoders = []
+            for member in members:
+                channel = by_idx[int(member["ch_idx"])]
+                width = int(channel["width"])
+                offset = int(channel["addr"]) - int(block_start)
+                is_float = bool(channel.get("is_float"))
+                signed = bool(channel.get("is_signed"))
+                bit_size = int(channel.get("bit_size", 0) or 0)
+                bit_shift = int(channel.get("bit_shift", 0) or 0)
+                if bit_size:
+                    unsigned_fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[width]
+                    unpacker = struct.Struct(unsigned_fmt)
+                    kind = "bit"
+                elif is_float:
+                    unpacker = struct.Struct("<f" if width == 4 else "<d")
+                    kind = "float"
+                else:
+                    fmt = {
+                        1: "<b" if signed else "<B",
+                        2: "<h" if signed else "<H",
+                        4: "<i" if signed else "<I",
+                        8: "<q" if signed else "<Q",
+                    }[width]
+                    unpacker = struct.Struct(fmt)
+                    kind = "float" if False else "int"
+                decoders.append((
+                    int(member["ch_idx"]), offset, width, unpacker, kind,
+                    bit_size, bit_shift, signed,
+                ))
+            specs.append((int(block_start), int(block_size), buffer, decoders))
+        return specs
+
+    def _run_jlink_fast_loop(self, link, parsed_channels):
+        """Max-throughput native J-Link polling loop using direct ReadMem.
+
+        No adaptive safety sleep: when the requested interval is shorter than
+        the real read cost the loop runs at the hardware/software limit; when
+        the requested interval is achievable it sleeps to the requested period.
+        """
+        reader = self._jlink_direct_readmem(link)
+        if reader is None:
+            return False
+        specs = self._build_jlink_fast_blocks(parsed_channels)
+        if not specs:
+            return False
+        wave_items = [
+            (("w", channel["ch_idx"]), channel["addr"], channel["width"])
+            for channel in parsed_channels
+        ]
+        local_batch = []
+        wall_anchor = time.time()
+        perf_anchor = time.perf_counter()
+        last_flush_time = wall_anchor
+        waiter = _DeadlineWaiter(spin_seconds=0.0004)
+        rate_window_start = time.perf_counter()
+        rate_rounds = 0
+        next_table_due = time.perf_counter()
+        next_table_check = time.perf_counter()
+        table_requests = []
+        table_interval = 0.2
+        next_layout_check = time.perf_counter() + 0.1
+        next_layout_due = time.perf_counter() + 0.4
+        skipped_packets = 0
+        try:
+            while self.running:
+                cycle_start = time.perf_counter()
+                t_now = wall_anchor + (cycle_start - perf_anchor)
+                now_mono = time.monotonic()
+                # Refresh low-rate table request snapshot at <= 50 Hz.
+                if cycle_start >= next_table_check:
+                    next_table_check = cycle_start + 0.02
+                    table_requests, table_interval, _table_version = self._snapshot_table_requests()
+                # Waveform read: one or few contiguous ReadMem calls.
+                try:
+                    with self.jlink_lock:
+                        for block_start, block_size, buffer, _decoders in specs:
+                            result = reader(int(block_start), int(block_size), buffer)
+                            if isinstance(result, int) and result not in (0, int(block_size)):
+                                raise RuntimeError(f"J-Link ReadMem 返回错误 {result}")
+                    packet = {}
+                    for block_start, block_size, buffer, decoders in specs:
+                        for (ch_idx, offset, width, unpacker, kind,
+                             bit_size, bit_shift, signed) in decoders:
+                            raw = unpacker.unpack_from(buffer, offset)[0]
+                            if kind == "float":
+                                packet[ch_idx] = float(raw)
+                            elif kind == "bit":
+                                value = (int(raw) >> bit_shift) & ((1 << bit_size) - 1)
+                                if signed and value & (1 << (bit_size - 1)):
+                                    value -= 1 << bit_size
+                                packet[ch_idx] = float(value)
+                            else:
+                                packet[ch_idx] = float(raw)
+                    local_batch.append((t_now, packet))
+                    self._consecutive_read_errors = 0
+                    self.is_link_alive = True
+                except Exception as exc:  # noqa: BLE001
+                    self._consecutive_read_errors += 1
+                    self._report_warning(f"采样读取失败，正在重试：{exc}")
+                    if self._consecutive_read_errors >= 3:
+                        self.is_link_alive = False
+                        self._report_link_lost(exc)
+                        break
+                    waiter.wait_until(time.perf_counter() + 0.03,
+                                      should_stop=lambda: not self.running)
+                    continue
+                # Low-rate table requests (5 Hz), capped so wave jitter stays small.
+                if table_requests and cycle_start >= next_table_due:
+                    selected_table, self._table_cursor = self._select_table_requests(
+                        False, wave_items, table_requests
+                    )
+                    next_table_due = cycle_start + table_interval
+                    if selected_table:
+                        table_items = [
+                            (("t", key), address, size)
+                            for key, address, size in selected_table
+                        ]
+                        try:
+                            with self.jlink_lock:
+                                results = self._jlink_read_all(link, table_items)
+                            self.table_signal.emit(
+                                {key: results.get(("t", key)) for key, _a, _s in selected_table},
+                                {key for key, _a, _s in selected_table},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._report_warning(f"采样表格读取失败，正在重试：{exc}")
+                if cycle_start >= next_layout_check:
+                    next_layout_check = cycle_start + 0.1
+                    if self._peek_layout_requests():
+                        next_layout_due = cycle_start
+                if now_mono >= next_layout_due:
+                    next_layout_due = now_mono + max(0.1, float(self._layout_interval))
+                    try:
+                        self._process_layout_requests(jlink_link=link)
+                    except Exception:
+                        pass
+                # Flush packet batches (same flow-control contract as generic loop).
+                if len(local_batch) >= 512 or (t_now - last_flush_time > 0.025):
+                    if self.running and local_batch:
+                        self._emit_or_buffer(local_batch)
+                    local_batch, last_flush_time = [], t_now
+                rate_rounds += 1
+                mono_now = time.perf_counter()
+                if mono_now - rate_window_start >= 0.5:
+                    elapsed = mono_now - rate_window_start
+                    if elapsed > 0:
+                        actual_hz = rate_rounds / elapsed
+                        self.rate_signal.emit(actual_hz)
+                        target_hz = (1.0 / self._target_interval
+                                     if self._target_interval > 0.0 else 0.0)
+                        self.pacing_signal.emit(
+                            target_hz,
+                            min(actual_hz, target_hz) if target_hz > 0 else actual_hz,
+                        )
+                    rate_rounds = 0
+                    rate_window_start = mono_now
+                # Pace only when the requested period is longer than the read.
+                target_interval = self._target_interval
+                if target_interval > 0.0:
+                    deadline = cycle_start + target_interval
+                    if time.perf_counter() < deadline:
+                        waiter.wait_until(deadline, should_stop=lambda: not self.running)
+        finally:
+            waiter.close()
+        return True
+
+    def _hs_capture_configure(self, link, channels):
+        """Validate firmware control block and configure ring capture channels."""
+        if link is None or self.elf_db is None or not (1 <= len(channels) <= 4):
+            return None
+        address = int(getattr(self.elf_db, "symbols", {}).get(self.HS_CAPTURE_SYMBOL, 0) or 0)
+        if not address:
+            return None
+        widths = []
+        for channel in channels:
+            info = None
+            try:
+                if self.elf_db is not None:
+                    info = self.elf_db.resolve(channel.get("path", ""))[1]
+            except Exception:
+                info = None
+            if info is not None and info.get("kind") not in ("scalar", "enum"):
+                return None
+            if info is not None and info.get("bit_size"):
+                return None
+            width = int(channel.get("width", 0) or 0)
+            if width not in (1, 2, 4):
+                return None
+            channel_address = int(channel.get("addr", 0) or 0)
+            if width == 4 and channel_address % 4 != 0:
+                return None
+            if width == 2 and channel_address % 2 != 0:
+                return None
+            widths.append(width)
+        try:
+            with self.jlink_lock:
+                words = [int(word) & 0xFFFFFFFF for word in link.memory_read32(
+                    address, self.HS_CAPTURE_HEADER_WORDS
+                )]
+        except Exception:
+            return None
+        if len(words) < self.HS_CAPTURE_HEADER_WORDS:
+            return None
+        magic = words[0]
+        version = words[1] & 0xFFFF
+        header_size = (words[1] >> 16) & 0xFFFF
+        sample_rate = int(words[3]) or 0
+        data_address = int(words[16]) or 0
+        buffer_words = int(words[17]) or 0
+        if (magic != self.HS_CAPTURE_MAGIC or version != 1 or header_size < 80
+                or sample_rate <= 0 or data_address == 0 or buffer_words <= 0):
+            return None
+        channel_count = len(channels)
+        usable_samples = buffer_words // channel_count
+        if usable_samples < 16:
+            return None
+        # Cover at least 4 poll intervals; cap at what host can read in chunks.
+        desired_capacity = max(64, min(4096, int(sample_rate // 4) or 64))
+        capacity = min(usable_samples, desired_capacity)
+        if capacity < 16:
+            return None
+        addresses = [int(channel["addr"]) for channel in channels]
+        while len(addresses) < 4:
+            addresses.append(0)
+        while len(widths) < 4:
+            widths.append(4)
+        config_words = [
+            int(capacity), 0, 0, int(channel_count),
+            *[int(x) & 0xFFFFFFFF for x in addresses],
+            *[int(x) & 0xFFFFFFFF for x in widths],
+        ]
+        try:
+            with self.jlink_lock:
+                link.memory_write32(address + 8, [0])
+                link.memory_write32(address + 16, config_words)
+                link.memory_write32(address + 8, [1])
+        except Exception:
+            try:
+                with self.jlink_lock:
+                    link.memory_write32(address + 8, [0])
+            except Exception:
+                pass
+            return None
+        return {
+            "address": address,
+            "data_address": data_address,
+            "rate_hz": float(sample_rate),
+            "capacity": int(capacity),
+            "channel_count": int(channel_count),
+            "channels": list(channels),
+        }
+
+    def _hs_capture_disable(self, link, header_address):
+        if link is None or not header_address:
+            return
+        try:
+            with self.jlink_lock:
+                link.memory_write32(int(header_address) + 8, [0])
+        except Exception:
+            pass
+
+    def _run_hs_capture(self, link, config_info):
+        """High-rate deterministic capture from firmware RAM ring buffer."""
+        header_address = int(config_info["address"])
+        data_address = int(config_info["data_address"])
+        rate_hz = max(1.0, float(config_info["rate_hz"]))
+        capacity = int(config_info["capacity"])
+        channel_count = int(config_info["channel_count"])
+        channels = list(config_info["channels"])
+        stride = 4 * channel_count
+        anchor_wall = time.time()
+        read_seq = 0
+        dropped = 0
+        target_hz = (1.0 / self._target_interval
+                     if self._target_interval > 0.0 else rate_hz)
+        self.rate_signal.emit(float(rate_hz))
+        self.pacing_signal.emit(float(target_hz), float(rate_hz))
+        local_batch = []
+        last_flush_time = time.time()
+        waiter = _DeadlineWaiter()
+        next_poll = time.perf_counter() + 0.015
+        next_table_due = time.perf_counter()
+        next_rate_report = time.perf_counter() + 0.5
+        next_layout_due = time.monotonic() + 0.4
+        read_window = 4096  # bytes per ring chunk
+        try:
+            while self.running:
+                cycle_start = time.perf_counter()
+                t_now = time.time()
+                # 5 Hz table reads (independent of ring sampling)
+                table_requests, table_interval, _version = self._snapshot_table_requests()
+                if table_requests and cycle_start >= next_table_due:
+                    selected_table, self._table_cursor = self._select_table_requests(
+                        False, [], table_requests
+                    )
+                    next_table_due = cycle_start + table_interval
+                    if selected_table:
+                        table_items = [
+                            (("t", key), address, size)
+                            for key, address, size in selected_table
+                        ]
+                        try:
+                            with self.jlink_lock:
+                                results = self._jlink_read_all(link, table_items)
+                            attempted = [request for request in selected_table]
+                            self.table_signal.emit(
+                                {key: results.get(("t", key)) for key, _a, _s in attempted},
+                                {key for key, _a, _s in attempted},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._report_warning(f"高速缓存模式表格读取失败：{exc}")
+                status = None
+                if cycle_start >= next_poll:
+                    next_poll = cycle_start + 0.015
+                    # Reset write_seq to 0 before enabling in configure; read stat.
+                    with self.jlink_lock:
+                        status = [int(word) & 0xFFFFFFFF for word in link.memory_read32(
+                            header_address + 8, 5
+                        )]
+                    control, fw_rate, fw_capacity, write_seq, fw_dropped = status
+                    if (control & 1) == 0:
+                        raise RuntimeError("固件高速缓存已停止")
+                    if fw_rate > 0:
+                        rate_hz = float(fw_rate)
+                    if fw_capacity > 0:
+                        capacity = min(int(fw_capacity), capacity or int(fw_capacity))
+                    write_seq &= 0xFFFFFFFF
+                    available = (write_seq - read_seq) & 0xFFFFFFFF
+                    if available > capacity:
+                        skipped = available - capacity
+                        read_seq = (read_seq + skipped) & 0xFFFFFFFF
+                        dropped += int(skipped)
+                        available = capacity
+                    max_samples = max(1, min(512, read_window // stride, capacity))
+                    remaining = min(available, max_samples)
+                    seq_cursor = read_seq
+                    consumed = 0
+                    while remaining > 0:
+                        slot = seq_cursor % capacity
+                        fit = min(remaining, capacity - slot)
+                        with self.jlink_lock:
+                            words = [int(w) & 0xFFFFFFFF for w in link.memory_read32(
+                                data_address + slot * stride, fit * channel_count
+                            )]
+                        if len(words) < fit * channel_count:
+                            raise RuntimeError("高速缓存数据读取不完整")
+                        raw = b"".join(word.to_bytes(4, "little") for word in words)
+                        for sample_index in range(fit):
+                            packet = {}
+                            base = sample_index * stride
+                            for ch_index, channel in enumerate(channels):
+                                value_raw = int.from_bytes(
+                                    raw[base + ch_index * 4:base + ch_index * 4 + 4],
+                                    "little",
+                                )
+                                packet[int(channel["ch_idx"])] = decode_sample_value(
+                                    value_raw, channel
+                                )
+                            sample_number = (seq_cursor + sample_index) & 0xFFFFFFFF
+                            local_batch.append((
+                                anchor_wall + sample_number / rate_hz,
+                                packet,
+                            ))
+                        seq_cursor = (seq_cursor + fit) & 0xFFFFFFFF
+                        remaining -= fit
+                        consumed += fit
+                    read_seq = (read_seq + consumed) & 0xFFFFFFFF
+                # Optional runtime container layout scans
+                if (self._peek_layout_requests()
+                        and time.monotonic() >= next_layout_due):
+                    next_layout_due = time.monotonic() + self._layout_interval
+                    try:
+                        self._process_layout_requests(jlink_link=link)
+                    except Exception:
+                        pass
+                if len(local_batch) >= 512 or (t_now - last_flush_time > 0.025):
+                    if self.running and local_batch:
+                        self._emit_or_buffer(local_batch)
+                    local_batch, last_flush_time = [], t_now
+                mono_now = time.perf_counter()
+                if mono_now >= next_rate_report:
+                    next_rate_report = mono_now + 0.5
+                    self.rate_signal.emit(float(rate_hz))
+                    target_hz = (1.0 / self._target_interval
+                                 if self._target_interval > 0.0 else rate_hz)
+                    self.pacing_signal.emit(float(target_hz), float(rate_hz))
+                    self.is_link_alive = True
+                delay = cycle_start + 0.015 - time.perf_counter()
+                if delay > 0:
+                    waiter.wait_until(time.perf_counter() + delay,
+                                      should_stop=lambda: not self.running)
+        finally:
+            waiter.close()
+
     def _jlink_read_all(self, link, items, deadline=None):
         blocks = self._jlink_blocks_for(items)
         self._cycle_deadline_hit = False
@@ -2547,11 +2977,34 @@ class HighSpeedSamplingWorker(QThread):
         self._readable_ranges = list(
             getattr(self.elf_db, "readable_ranges", None) or ()
         ) if self.elf_db is not None else []
+        if (not openocd_mode and self.jlink is not None
+                and bool(getattr(self.config, "hs_capture_enabled", False))
+                and self.elf_db is not None
+                and parsed_channels):
+            hs_info = self._hs_capture_configure(self.jlink, parsed_channels)
+            if hs_info is not None:
+                try:
+                    self._run_hs_capture(self.jlink, hs_info)
+                finally:
+                    self._hs_capture_disable(self.jlink, hs_info["address"])
+                self.active_socket = None
+                return
+        if (not openocd_mode and self.jlink is not None and parsed_channels
+                and self._jlink_direct_readmem(self.jlink) is not None):
+            handled = self._run_jlink_fast_loop(self.jlink, parsed_channels)
+            if handled:
+                self.active_socket = None
+                return
         wave_items = [
             (("w", channel["ch_idx"]), channel["addr"], channel["width"])
             for channel in parsed_channels
         ]
         wave_active = bool(wave_items)
+        fast_single = (
+            wave_active and len(parsed_channels) == 1
+            and self._target_interval > 0.0
+            and (1.0 / self._target_interval) >= 2000.0
+        )
         s = None
         if openocd_mode:
             try:
@@ -2711,17 +3164,23 @@ class HighSpeedSamplingWorker(QThread):
                             self.rate_signal.emit(rate_rounds / elapsed)
                             target_hz = (1.0 / self._target_interval
                                          if self._target_interval > 0.0 else 0.0)
-                            effective_period = max(self._target_interval,
-                                                   self._effective_interval)
-                            effective_hz = (1.0 / effective_period
-                                            if effective_period > 0.0 else 0.0)
+                            if fast_single:
+                                effective_hz = rate_rounds / elapsed if elapsed > 0 else 0.0
+                            else:
+                                effective_period = max(self._target_interval,
+                                                       self._effective_interval)
+                                effective_hz = (1.0 / effective_period
+                                                if effective_period > 0.0 else 0.0)
                             self.pacing_signal.emit(target_hz, effective_hz)
                         rate_rounds = 0
                         rate_window_start = mono_now
                 mono_now = time.perf_counter()
                 if wave_active:
-                    self._record_cycle(mono_now - cycle_start, mono_now)
-                    period = max(self._target_interval, self._effective_interval)
+                    if fast_single:
+                        period = 0.0
+                    else:
+                        self._record_cycle(mono_now - cycle_start, mono_now)
+                        period = max(self._target_interval, self._effective_interval)
                 else:
                     period = table_interval if table_requests else 0.05
                 if period > 0.0:

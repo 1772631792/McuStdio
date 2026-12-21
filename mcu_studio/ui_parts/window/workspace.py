@@ -506,6 +506,52 @@ class _WindowWorkspaceMixin:
             )
         return removed
 
+    def _refresh_hs_capture_ui(self):
+        button = getattr(self, "btn_hs_capture", None)
+        if button is None:
+            return
+        database = getattr(self, "elf_db", None)
+        has_symbol = bool(
+            database is not None
+            and getattr(database, "symbols", {}).get("mcu_hs_capture")
+        )
+        button.setVisible(has_symbol)
+        jlink_mode = getattr(self.config, "backend_mode", "JLINK") == "JLINK"
+        button.setEnabled(has_symbol and jlink_mode)
+        if not has_symbol:
+            saved = False
+        else:
+            saved = self.db.get_config("hs_capture_enabled", "0") == "1"
+        self.config.hs_capture_enabled = bool(saved and has_symbol and jlink_mode)
+        button.blockSignals(True)
+        button.setChecked(bool(saved and has_symbol and jlink_mode))
+        button.blockSignals(False)
+        if has_symbol:
+            if jlink_mode:
+                button.setToolTip(
+                    "可选固件高速缓存采样：从 mcu_hs_capture RAM 环形缓冲读取确定性采样序列"
+                    "（按固件定时器采样率，例如 8 kHz）；需固件集成 mcu_hs_capture 接口。"
+                )
+            else:
+                button.setToolTip("高速缓存模式仅支持 J-Link 原生后端")
+
+    def toggle_hs_capture(self, checked):
+        enabled = bool(checked)
+        database = getattr(self, "elf_db", None)
+        if enabled and not (database is not None and database.symbols.get("mcu_hs_capture")):
+            self.btn_hs_capture.blockSignals(True)
+            self.btn_hs_capture.setChecked(False)
+            self.btn_hs_capture.blockSignals(False)
+            return
+        self.config.hs_capture_enabled = enabled
+        self.db.save_config("hs_capture_enabled", "1" if enabled else "0")
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(
+                "已切换为固件高速缓存采样（如计数器未就绪将回退 SWD 轮询）"
+                if enabled else "已切换为 SWD 轮询采样"
+            )
+        self.restart_sampling_thread()
+
     def export_variable_csv(self, preferred_path=None):
         if getattr(self, "_csv_export_prepare_worker", None) is not None or getattr(
             self, "_csv_export_worker", None

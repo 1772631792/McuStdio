@@ -574,6 +574,16 @@ class _WindowLifecycleMixin:
             "font-family: 'Consolas'; font-size: 11px;"
         )
         top.addWidget(self.lbl_sample_actual)
+        self.btn_hs_capture = QPushButton("高速缓存")
+        self.btn_hs_capture.setProperty("plotTool", True)
+        self.btn_hs_capture.setCheckable(True)
+        self.btn_hs_capture.setChecked(False)
+        self.btn_hs_capture.setVisible(False)
+        self.btn_hs_capture.setToolTip(
+            "可选固件高速缓存采样：读取 mcu_hs_capture RAM 环形缓冲，按固件采样率输出确定性时间轴（需固件集成接口，J-Link 原生）"
+        )
+        self.btn_hs_capture.toggled.connect(self.toggle_hs_capture)
+        top.addWidget(self.btn_hs_capture)
 
         action_strip = QFrame()
         action_strip.setObjectName("actionStrip")

@@ -1,5 +1,16 @@
 # 更新记录
 
+## [2.6.0] - 2026-12-21
+
+- 版本号升为 2.6.0，汇总 2.5.8/2.5.9 及本轮调试性能与稳定性改进。
+- **原生 C 高速采样子进程稳定化**：C 子进程复制私有 `JLink_x64.dll` 副本（隔离多进程 J-Link DLL 全局状态，与 pylink 一致）并在退出时删除；父进程为每个采样子进程建立独立 `TEMP/TMP/TMPDIR` 目录并在结束/强杀后递归清理；默认启用原生 C 路径，`MCU_STUDIO_NATIVE_SAMPLER=0` 可回退 Python；冻结版 Python 回退命令修复为 `--fast-sampler`。
+- **长时间运行与关闭稳定性**：采样子进程 1.2 s 无帧看门狗自动终止并报告链路丢失；停止/强制关闭/`atexit` 立即 kill 子进程并关闭 socket；stderr 改临时文件、错误限行、J-Link 弹窗回调抑制；关闭等待缩短（采样 120 ms / 历史 150 ms）、重试上限 4、关闭前 SQLite `busy_timeout=250 ms`。
+- **采样节拍与表格体验**：全档位固定时间网格 + 1.5 ms 尾部自旋；高采样饱和时严格波形优先；首次启动/新出现表格字段必读初值（每节拍最多 8 个小字段），取得初值后仅空闲余量刷新；5 Hz 表格读取在子进程空闲余量完成。
+- **导出收尾卡顿修复**：导出内存快照改为 2048 点分块拷贝并让出 GIL，消除长时间运行后导出末尾 3 个约 5 ms 间隔成簇（16:56 实测末尾 50 点最大间隔 0.42 ms）；CSV 历史查询/合并/写盘与 SQLite 回退仍为后台线程。
+- **适配器速度精简**：仅保留 4 MHz（推荐）/8 MHz，移除 1/2/12 MHz，旧配置自动回退 4 MHz。
+- **可选固件 RAM 环形缓冲 8 kHz 模式**：`firmware/mcu_hs_capture.{h,c}` + `firmware/README.md`，工具检测 `mcu_hs_capture` 符号显示“高速缓存”按钮；512 槽适配 PY32 4 KB RAM（2 kHz/256 ms、4 kHz/128 ms、8 kHz/64 ms 缓冲），模拟 8 kHz 输出固定 0.125 ms 时间网格。
+- **测试与打包**：`tools/validate_project.py` 148 项、MCP 42 项、`main.py --self-test` 通过；更新 `tools/benchmark_ui.py`、`tools/benchmark_jlink_fast.py`、`tools/hw_flash_smoke.py`；单文件 EXE 与便携版均包含 `runtime/fast_sampler.exe`。
+
 ## [2.5.9] - 2026-12-21
 
 - 采样速率透明化：主工具栏新增“实际采样频率 / 目标频率”实时显示；当 SWD 轮询达不到目标（如 8 kHz）时用橙色显示实际降速结果，并在 tooltip 明确提示 SWD 轮询限制与 CSV 使用实际采样时间戳；需要捕捉 2 ms 级 PID 超调需固件侧 RAM 环形缓冲/定时器采样，不能依赖 SWD 轮询。

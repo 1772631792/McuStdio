@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.5.9
+# MCU Live Watch Studio V2.6.0
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.5.9 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.6.0 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 目录
 
-- [V2.5.9 重点更新](#v259-重点更新)
+- [V2.6.0 重点更新](#v260-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
@@ -28,39 +28,33 @@
 - [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.5.9 重点更新
+## V2.6.0 重点更新
 
-- **全档位节拍与低速多变量**：J-Link 快路径按固定时间网格推进，偶发延迟自动补拍；4/16/64 路在 200/500/1000/2000/8000 Hz 目标下 p50 精确到目标周期，4 路闭环 1000/2000 Hz 可达；硬件极限受探针单次读限制（本机旧 J-Link V9 @4 MHz：单变量≈3.8 kHz、4 路连续≈3.2 kHz、16 路连续≈1.8 kHz、64 路连续≈0.65 kHz、16 路分散≈252 Hz；更新探针/更高 SWD 时钟按 LiveDebug 指标更高）。
-- **导出尾部 GIL 卡顿修复**：导出内存快照改为 2048 点分块复制并让出 GIL；冻结版 Python 回退子进程改用 `--fast-sampler`。导出末尾 3 点约 5 ms 间隔来自导出瞬间 GUI 线程长时间持 GIL 的兼容路径（正常独立采样子进程不受影响）；如仍见可等停止后 100 ms 导出。
-- **首启表格初值保证**：表格字段首次出现/启动时必读一次（无采样余量也补读，最多 8 个小字段），取得初值后高采样饱和时保持严格波形优先（仅空闲余量刷新），不再出现只读表格变量长期“读取中…”。
-- **原生 C 子进程私有 DLL 隔离**：与 pylink 相同，每个 C/Python 采样子进程使用独立的临时 J-Link DLL 副本和独立临时目录（退出/强杀后清理），消除与主进程共享 DLL 状态导致的重连/超时；默认使用 C 路径（`MCU_STUDIO_NATIVE_SAMPLER=0` 可强制 Python 回退），保留看门狗/立即回收/严格波形优先。
-- **长时间运行/关闭卡死修复**：采样子进程 1.2 s 无帧看门狗自动终止并报链路丢失；停止/强制关闭/退出立即回收原生子进程与 socket，stderr 落临时文件避免管道阻塞；关闭等待与重试缩短，DB `busy_timeout=250 ms`，J-Link 超时不再弹窗；探针若已底层无响应需重新插拔 USB/上电。
-- **原生 C 高速采样进程 + 严格优先波形**：`runtime/fast_sampler.exe`（`tools/native_fast_sampler.c`）直接调用 J-Link DLL，QPC 时间戳、预分配内存统一释放、固定网格节拍；采样子进程优先使用原生程序，缺失回退 Python。常规采样父进程不访问 J-Link，表格在子进程空闲余量读取；饱和时表格暂停；适配器速度仅 4 MHz（推荐）/8 MHz。
-- **12 MHz 选项移除与严格优先波形**：适配器速度仅保留 4 MHz（推荐）/8 MHz；采样优先保证波形，饱和时表格只在采样空闲余量刷新（不强制插入表格读取）；采样子进程提升为 High 优先级。8 kHz 请求实机复测 p50≈0.265 ms、p99≈0.462 ms、≥3 ms=0。
-- **消除周期性 3 ms 采样间隔与长期偶发尖峰**：原生 J-Link 快路径改为独立子进程轮询（本机 TCP 传帧 + 高精度时间戳），隔离 GUI 重绘/Python GIL；子进程关闭 GC 并提高优先级，5 Hz 表格读取也迁入子进程并用空闲余量执行。完整应用 3.5 s 实测 ≥3 ms 间隔 0 次（p99≈0.63 ms）；所有档位按固定时间网格推进，低速多变量（如 16/64 路 200/500 Hz）可达目标周期。
-- **采样实际频率透明化**：顶部采样区显示“实际 Hz / 目标 Hz”；SWD 轮询达不到 8 kHz 等目标时以橙色提示实际降速结果，并在 CSV 中保留真实采样时间戳。原生 J-Link 已改走 `JLINKARM_ReadMem` 快路径并改用高精度时间戳（单变量 4B @4 MHz 旧固件实测约 3.8 kHz；4 路连续目标 1/2 kHz 约 975/1957 Hz）。
-- **可选固件 RAM 环形缓冲 8 kHz 模式**：提供 `firmware/mcu_hs_capture.h/.c` 通用接口；固件集成后在采样区勾选“高速缓存”，工具批量读取环形缓冲并按固件采样率输出确定性 0.125 ms 采样点（最多 4 路，未集成时回退 SWD 轮询）。
-- **采样节拍稳定与表格解耦**：自适应周期改为中位数成本 + 迟滞控制，不再长时间降到 143 Hz 或频繁在 1–3 ms 间抖动；5 Hz 表格读取增加每周期预算上限（额外 1024 B / 8 命令），大结构体展开时波形采样间隔更稳定。
-- **CSV 导出容错**：历史数据库损坏（`database disk image is malformed`）、被占用或缺少表时不再弹出一串英文并中止，改为中文说明并回退到仅导出当前内存数据；历史正常时仍合并 SQLite 历史与内存数据。
-- **V2.5.8 内容**：C++/STL 容器与智能指针运行期展开、`vector<bool>`、RTTI 动态类型、ELF/AXF 符号/DWARF5 `addrx`/函数行表/诊断、烧录提速与降速回退、烧录后复位选项、5 Hz 表格刷新、异步 CSV 导出、登录/主窗口布局与右键菜单修复、实物烧录与性能测试报告等，详见 [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)。
-- 数据库结构未变化，V2.5.8 及更早版本保存的配置数据库可直接使用。
+- **原生 C 子进程私有 DLL 隔离**：与 pylink 相同，C/Python 采样子进程使用独立临时 `JLink_x64.dll` 副本和独立临时目录并在结束/强杀后清理，消除与主进程共享 DLL 状态导致的断连、重连和探针卡死；默认原生 C（`MCU_STUDIO_NATIVE_SAMPLER=0` 可回退 Python）。实机 4 MHz 约 3,000–3,200 Hz，p99≈0.59 ms。
+- **首次启动表格初值保证**：启动/新出现字段必读一次（无空闲余量也最多补 8 个小字段），拿到值后高采样饱和保持严格波形优先，仅空闲余量刷新；解决首次启动纯表格变量长期“读取中…”。
+- **导出收尾卡顿修复**：内存快照 2048 点分块复制并让出 GIL；最新 28.2 s / 85,068 行导出末尾 50 点最大间隔 0.42 ms，p50=0.313 ms、p99=0.591 ms、p99.9=0.841 ms。
+- **长时间运行/关闭可靠性**：1.2 s 无帧看门狗、停止/强制关闭/`atexit` 立即回收子进程、stderr 落临时文件并抑制 J-Link 弹窗、关闭等待 120/150 ms、重试上限 4、DB `busy_timeout=250 ms`。
+- **适配器速度精简**：仅保留 4 MHz（推荐）/8 MHz，默认 4 MHz；移除 1/2/12 MHz。
+- **可选固件 RAM 环形缓冲 8 kHz 模式**：`firmware/mcu_hs_capture.{h,c}` + `firmware/README.md`，512 槽适配小 RAM；模拟 8 kHz 间隔约 0.125 ms。
+- **继承 2.5.8/2.5.9 能力**：C++/STL 运行期展开、`vector<bool>`、RTTI 动态类型、ELF/AXF 符号/DWARF5、烧录提速/降速回退、烧录后复位选项、5 Hz 表格刷新、异步 CSV 导出与历史容错、实物烧录/性能测试与报告等，详见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)。
+- 数据库结构未变化，V2.5.9 及更早版本保存的配置数据库可直接使用。
 
-完整版本变化见 [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)和[更新记录](docs/releases/CHANGELOG.md)。
+完整版本变化见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)和[更新记录](docs/releases/CHANGELOG.md)。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.5.9 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.5.9) 提供以下附件：
+[MCU Live Watch Studio V2.6.0 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.6.0) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.5.9.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/Mcu_Studio_Portable_v2.5.9.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
-| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.5.9/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.6.0.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/Mcu_Studio_Portable_v2.6.0.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.6.0/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.5.9.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.6.0.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -470,7 +464,7 @@ python .\build_portable.py
 
 ```powershell
 python .\release.py --dry-run   # 检查令牌、产物与连通性
-python .\release.py             # 创建/更新 v2.5.9 Release 并上传附件
+python .\release.py             # 创建/更新 v2.6.0 Release 并上传附件
 ```
 
 旧的可视化上传工具仍然可用：
@@ -515,6 +509,7 @@ McuStdio/
 - [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)
 - [固件高速缓存采集接口](firmware/README.md)
 - [MCP 目录与手动接入说明](mcp/README.md)
+- [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)
 - [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)
 - [V2.5.8 发布说明](docs/releases/RELEASE_NOTES_V2.5.8.md)
 - [V2.5.7 发布说明](docs/releases/RELEASE_NOTES_V2.5.7.md)

@@ -1,6 +1,6 @@
 """MCU Live Watch Studio application package."""
 
-__version__ = "2.5.9"
+__version__ = "2.6.0"
 
 __all__ = ["__version__", "run_application"]
 

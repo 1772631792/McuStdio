@@ -10,8 +10,8 @@ git credential fill（只读取已保存凭据，不执行 git 操作）。
 用法：
     python release.py --dry-run     # 只检查令牌、产物和连通性
     python release.py               # 创建 / 复用 v{版本} Release 并上传
-    python release.py --version 2.5.9
-    python release.py --tag v2.5.9
+    python release.py --version 2.6.0
+    python release.py --tag v2.6.0
     python release.py --commit      # 先 git add/commit/push 当前改动
 """
 

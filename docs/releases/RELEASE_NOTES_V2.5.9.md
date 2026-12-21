@@ -21,6 +21,7 @@ V2.5.9 修复 CSV 导出在历史数据库异常时直接报英文错误的问�
   - `HighSpeedSamplingWorker.stop()`、标题栏强制关闭与 `atexit` 均立即 kill 子进程并关闭 socket，避免遗留 `fast_sampler.exe` 占用 J-Link 导致托盘/下次启动异常；`stderr` 改临时文件防止管道满阻塞，错误输出每种进程限 5 行。
   - 关闭重试上限 8→4，采样等待 300→120 ms、历史写入等待 500→150 ms；关闭前 `PRAGMA busy_timeout=250 ms`，避免数据库锁让关闭界面未响应；无响应 worker 关闭后约 0.5 s 内退出。
   - 实机无响应探针需物理重新插拔 J-Link USB 或重新上电恢复；软件侧不再弹模态超时框。
+- **默认恢复 Python 采样进程（稳定性优先）**：实测原生 C 子进程与主进程并发打开 J-Link 时，在部分驱动/探针上会 destabilize 主连接造成开局反复重连；现已将默认路径切回 Python `fast_sampler.py`（仍保留独立进程、严格波形优先、表格空闲读取、1.2 s 看门狗、立即关闭回收、静默 J-Link 回调）。原生 C `runtime/fast_sampler.exe` 改为可选，需设置 `MCU_STUDIO_NATIVE_SAMPLER=1` 才启用。若探针此前已因驱动超时卡死，请重新插拔 J-Link USB 一次。
 - 继承 V2.5.8 的 C++/STL 运行期展开、RTTI 动态类型、ELF/AXF 符号提取增强、烧录提速/降速回退、5 Hz 表格刷新、异步 CSV 导出、界面布局与右键菜单修复等全部改进。
 
 ## 兼容性

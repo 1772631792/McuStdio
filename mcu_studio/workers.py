@@ -2617,6 +2617,12 @@ class HighSpeedSamplingWorker(QThread):
 
     @staticmethod
     def _native_fast_sampler_path():
+        # Default to the more compatible Python sampler child.  The native C
+        # child remains available as an explicit opt-in for experiments, but
+        # opening a second J-Link DLL session from it can break the parent
+        # connection on some probes/drivers, causing startup reconnect loops.
+        if os.environ.get("MCU_STUDIO_NATIVE_SAMPLER", "").strip() != "1":
+            return None
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         candidates = []
         if getattr(sys, "frozen", False):

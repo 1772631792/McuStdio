@@ -2,15 +2,18 @@
 
 The GUI process starts this module (or the frozen EXE with --fast-sampler),
 writes one JSON configuration line to stdin, then reads length-prefixed
-pickle frames from stdout:
-    (timestamped_batch, measured_rate_hz_or_none)
-Running the polling loop in a separate OS process keeps waveform sampling
-timestamps free from GUI rendering / Python GIL stalls in the main process.
+pickle frames from a localhost TCP socket:
+    (timestamped_batch, measured_rate_hz_or_none, table_payload)
+
+The child also services the low-rate watch-table reads (published by the GUI
+through a small JSON file) during idle gaps in the waveform pacing, avoiding
+cross-process J-Link contention and GUI-GIL induced sampling gaps.
 """
 
 from __future__ import annotations
 
 import ctypes
+import gc
 import json
 import os
 import pickle
@@ -56,37 +59,12 @@ def _build_decoders(channels, blocks):
     return specs
 
 
-def _read_frame(reader, specs):
-    with _NO_LOCK:
-        for block_start, block_size, buffer, _decoders in specs:
-            result = reader(block_start, block_size, buffer)
-            if isinstance(result, int) and result not in (0, block_size):
-                raise RuntimeError(f"J-Link ReadMem error {result}")
-    packet = {}
-    for _start, _size, buffer, decoders in specs:
-        for ch_idx, offset, unpacker, kind, bit_size, bit_shift, signed in decoders:
-            raw = unpacker.unpack_from(buffer, offset)[0]
-            if kind == "float":
-                packet[ch_idx] = float(raw)
-            elif kind == "bit":
-                value = (int(raw) >> bit_shift) & ((1 << bit_size) - 1)
-                if signed and value & (1 << (bit_size - 1)):
-                    value -= 1 << bit_size
-                packet[ch_idx] = float(value)
-            else:
-                packet[ch_idx] = float(raw)
-    return packet
-
-
-class _NoLock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-
-_NO_LOCK = _NoLock()
+def _raise_process_priority():
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000)
+    except Exception:
+        pass
 
 
 def main():
@@ -99,6 +77,8 @@ def main():
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
+    gc.disable()
+    _raise_process_priority()
     import pylink
     from .core import jlink_dll_path
 
@@ -111,11 +91,46 @@ def main():
     channels = list(config["channels"])
     specs = _build_decoders(channels, list(config["blocks"]))
     target_interval = max(0.0, float(config.get("target_interval", 0.0)))
+    table_path = str(config.get("table_path", "") or "")
     packet_interval = 0.02
 
-    def send(batch, rate=None):
-        payload = pickle.dumps((batch, rate), protocol=4)
+    def send(batch, rate=None, table_payload=None):
+        payload = pickle.dumps((batch, rate, table_payload or []), protocol=4)
         sock.sendall(struct.pack("<I", len(payload)) + payload)
+
+    def read_wave_packet():
+        for block_start, block_size, buffer, _decoders in specs:
+            result = reader(block_start, block_size, buffer)
+            if isinstance(result, int) and result not in (0, block_size):
+                raise RuntimeError(f"J-Link ReadMem error {result}")
+        packet = {}
+        for _start, _size, buffer, decoders in specs:
+            for ch_idx, offset, unpacker, kind, bit_size, bit_shift, signed in decoders:
+                raw = unpacker.unpack_from(buffer, offset)[0]
+                if kind == "float":
+                    packet[ch_idx] = float(raw)
+                elif kind == "bit":
+                    value = (int(raw) >> bit_shift) & ((1 << bit_size) - 1)
+                    if signed and value & (1 << (bit_size - 1)):
+                        value -= 1 << bit_size
+                    packet[ch_idx] = float(value)
+                else:
+                    packet[ch_idx] = float(raw)
+        return packet
+
+    def read_table_bytes(address, size):
+        buffer = ctypes.create_string_buffer(int(size))
+        result = reader(int(address), int(size), buffer)
+        if isinstance(result, int) and result not in (0, int(size)):
+            raise RuntimeError(f"J-Link table ReadMem error {result}")
+        return buffer.raw[:int(size)]
+
+    table_requests = []
+    table_interval = 0.2
+    table_cursor = 0
+    table_file_stamp = None
+    next_table_file_check = 0.0
+    next_table_due = 0.0
 
     wall_anchor = time.time()
     perf_anchor = time.perf_counter()
@@ -128,7 +143,7 @@ def main():
         while True:
             cycle_start = time.perf_counter()
             t_now = wall_anchor + (cycle_start - perf_anchor)
-            packet = _read_frame(reader, specs)
+            packet = read_wave_packet()
             batch.append((t_now, packet))
             rate_rounds += 1
             rate_value = None
@@ -136,29 +151,83 @@ def main():
                 rate_value = rate_rounds / (cycle_start - rate_window_start)
                 rate_rounds = 0
                 rate_window_start = cycle_start
+            if target_interval > 0.0:
+                next_deadline += target_interval
+                if next_deadline <= cycle_start:
+                    if cycle_start - next_deadline > target_interval:
+                        next_deadline = cycle_start
+            table_payload = []
+            now = time.perf_counter()
+            if table_path and now >= next_table_file_check:
+                next_table_file_check = now + 0.1
+                try:
+                    stat_result = os.stat(table_path)
+                    stamp = (stat_result.st_mtime_ns, stat_result.st_size)
+                    if stamp != table_file_stamp:
+                        with open(table_path, "rb") as handle:
+                            raw = handle.read()
+                        if raw:
+                            payload_cfg = json.loads(raw.decode("utf-8"))
+                            table_requests = list(payload_cfg.get("requests", []))
+                            table_interval = max(0.02, float(payload_cfg.get("interval", 0.2)))
+                            table_cursor = 0
+                            table_file_stamp = stamp
+                except (OSError, ValueError, TypeError):
+                    pass
+            if table_requests and now >= next_table_due:
+                # Use pacing slack first; when polling already saturates the
+                # bus, read just one small field per table tick so waveform
+                # timing isn't disrupted by multi-millisecond table batches.
+                reads = []
+                total_bytes = 0
+                base_cursor = table_cursor % len(table_requests)
+                cursor = base_cursor
+                slack = (next_deadline - time.perf_counter()) if target_interval > 0 else 0.0
+                while len(reads) < 8 and total_bytes < 1024:
+                    if target_interval > 0 and slack < 0.00035:
+                        break
+                    key, address, size = table_requests[cursor % len(table_requests)]
+                    try:
+                        data = read_table_bytes(address, size)
+                    except Exception:
+                        reads = []
+                        break
+                    reads.append((key, data))
+                    total_bytes += int(size)
+                    cursor += 1
+                    if target_interval > 0:
+                        slack = next_deadline - time.perf_counter()
+                    if cursor - base_cursor >= len(table_requests):
+                        break
+                if not reads:
+                    # Saturated target: still advance the table by one field.
+                    key, address, size = table_requests[base_cursor]
+                    try:
+                        reads.append((key, read_table_bytes(address, size)))
+                        cursor += 1
+                    except Exception:
+                        reads = []
+                if reads:
+                    table_cursor = cursor % len(table_requests)
+                    next_table_due = time.perf_counter() + table_interval
+                    table_payload = reads
             if (len(batch) >= 512 or cycle_start - last_send >= packet_interval
-                    or rate_value is not None):
-                send(batch, rate_value)
+                    or rate_value is not None or table_payload):
+                send(batch, rate_value, table_payload)
                 batch = []
                 last_send = cycle_start
             if target_interval > 0.0:
-                next_deadline += target_interval
-                now = time.perf_counter()
-                if next_deadline <= now:
-                    if now - next_deadline > target_interval:
-                        next_deadline = now
-                else:
-                    while True:
-                        now = time.perf_counter()
-                        if now >= next_deadline:
-                            break
-                        if now - last_send >= packet_interval:
-                            send(batch, None)
-                            batch = []
-                            last_send = now
-                        remaining = next_deadline - now
-                        if remaining > 0.0015:
-                            time.sleep(min(0.004, remaining - 0.0015))
+                while True:
+                    now = time.perf_counter()
+                    if now >= next_deadline:
+                        break
+                    if now - last_send >= packet_interval:
+                        send(batch, None)
+                        batch = []
+                        last_send = now
+                    remaining = next_deadline - now
+                    if remaining > 0.0015:
+                        time.sleep(min(0.004, remaining - 0.0015))
     except (BrokenPipeError, ConnectionError, KeyboardInterrupt, SystemExit):
         pass
     except Exception as exc:  # noqa: BLE001

@@ -2561,7 +2561,7 @@ class HighSpeedSamplingWorker(QThread):
         reader = HighSpeedSamplingWorker._jlink_direct_readmem(link)
         return reader is not None and type(reader).__name__ in ("_FuncPtr", "_CFuncPtr")
 
-    def _service_jlink_auxiliary(self, link, wave_items, aux):
+    def _service_jlink_auxiliary(self, link, wave_items, aux, enable_table=True):
         cycle_start = time.perf_counter()
         now_mono = time.monotonic()
         if cycle_start >= aux["next_table_check"]:
@@ -2569,7 +2569,7 @@ class HighSpeedSamplingWorker(QThread):
             requests, interval, _version = self._snapshot_table_requests()
             aux["table_requests"] = requests
             aux["table_interval"] = interval
-        if aux["table_requests"] and cycle_start >= aux["next_table_due"]:
+        if enable_table and aux["table_requests"] and cycle_start >= aux["next_table_due"]:
             selected, self._table_cursor = self._select_table_requests(
                 False, wave_items, aux["table_requests"]
             )
@@ -2644,6 +2644,7 @@ class HighSpeedSamplingWorker(QThread):
         listener = None
         connection = None
         process = None
+        table_path = ""
         started = False
         stderr_text = ""
         try:
@@ -2656,8 +2657,11 @@ class HighSpeedSamplingWorker(QThread):
             except Exception:
                 return False
             port = int(listener.getsockname()[1])
+            fd, table_path = tempfile.mkstemp(prefix="mcu_hs_table_", suffix=".json")
+            os.close(fd)
             payload = {
                 "port": port,
+                "table_path": table_path,
                 "jlink_dll_dir": str(getattr(self.config, "jlink_dll_dir", "")),
                 "connect_device": str(
                     getattr(self.config, "jlink_connect_device", "")
@@ -2713,6 +2717,31 @@ class HighSpeedSamplingWorker(QThread):
                 "next_layout_check": time.perf_counter() + 0.1,
                 "next_layout_due": time.perf_counter() + 0.4,
             }
+            last_table_version = -1
+
+            def publish_table():
+                nonlocal last_table_version
+                requests, interval, version = self._snapshot_table_requests()
+                if version == last_table_version:
+                    return
+                last_table_version = version
+                entries = []
+                for key, address, size in requests:
+                    if isinstance(key, tuple):
+                        key = list(key)
+                    entries.append([key, int(address), int(size)])
+                try:
+                    temp_path = table_path + ".tmp"
+                    with open(temp_path, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            {"requests": entries, "interval": float(interval)},
+                            handle, separators=(",", ":"),
+                        )
+                    os.replace(temp_path, table_path)
+                except OSError:
+                    pass
+
+            publish_table()
 
             def recv_exact(count):
                 chunks = bytearray()
@@ -2722,7 +2751,10 @@ class HighSpeedSamplingWorker(QThread):
                     try:
                         part = connection.recv(count - len(chunks))
                     except socket.timeout:
-                        self._service_jlink_auxiliary(link, wave_items, aux)
+                        publish_table()
+                        self._service_jlink_auxiliary(
+                            link, wave_items, aux, enable_table=False
+                        )
                         continue
                     except OSError:
                         return None
@@ -2741,8 +2773,14 @@ class HighSpeedSamplingWorker(QThread):
                 raw = recv_exact(frame_length)
                 if raw is None:
                     break
-                batch, measured_rate = pickle.loads(raw)
+                batch, measured_rate, table_payload = pickle.loads(raw)
                 started = True
+                if table_payload:
+                    table_results = {}
+                    for key, data in table_payload:
+                        table_key = tuple(key) if isinstance(key, list) else key
+                        table_results[table_key] = data
+                    self.table_signal.emit(table_results, set(table_results.keys()))
                 if measured_rate is not None:
                     actual_hz = float(measured_rate)
                     target_hz = (1.0 / self._target_interval
@@ -2755,7 +2793,10 @@ class HighSpeedSamplingWorker(QThread):
                     self.is_link_alive = True
                 if batch:
                     self._emit_or_buffer(batch)
-                self._service_jlink_auxiliary(link, wave_items, aux)
+                publish_table()
+                self._service_jlink_auxiliary(
+                    link, wave_items, aux, enable_table=False
+                )
             if self.running and not started:
                 try:
                     stderr_text = (process.stderr.read() or b"").decode(
@@ -2776,6 +2817,12 @@ class HighSpeedSamplingWorker(QThread):
             self._report_warning(f"高速采样子进程异常：{exc}")
             return True
         finally:
+            if table_path:
+                for stale in (table_path, table_path + ".tmp"):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
             if connection is not None:
                 try:
                     connection.close()

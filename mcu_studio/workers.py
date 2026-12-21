@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from . import runtime_objects as runtime_objects
 from .core import (
     ElfDatabase,
     build_openocd_bulk_read_command,
@@ -1486,6 +1487,7 @@ class HistoryQueryWorker(QThread):
 class HighSpeedSamplingWorker(QThread):
     data_received = pyqtSignal(list)
     table_signal = pyqtSignal(dict, object)
+    layout_signal = pyqtSignal(dict)
     link_lost = pyqtSignal(str)
     warning_signal = pyqtSignal(str)
     rate_signal = pyqtSignal(float)
@@ -1528,6 +1530,13 @@ class HighSpeedSamplingWorker(QThread):
         self._table_cursor = 0
         self._cycle_skipped_keys = set()
         self._cycle_deadline_hit = False
+        self._layout_lock = threading.Lock()
+        self._layout_requests = []
+        self._layout_interval = 0.4
+        self._layout_next_run = 0.0
+        self._layout_cache = {}
+        self._layout_forced = False
+        self._layout_failed = {}
         # OpenOCD read strategy: native read_memory command, batched join,
         # optional emberprobe_read_scatter, with legacy mdw/mdh/mdb fallback.
         self._openocd_read_cmd = "ocd_read_memory"
@@ -1588,6 +1597,141 @@ class HighSpeedSamplingWorker(QThread):
                 self._table_cursor = 0
                 self._plan_cache.clear()
             self._table_interval = interval
+
+    def set_layout_requests(self, requests, interval=0.4):
+        try:
+            cleaned = []
+            for request in requests or ():
+                if not isinstance(request, dict) or not request.get("key"):
+                    continue
+                info = request.get("info")
+                if not isinstance(info, dict):
+                    continue
+                cleaned.append({
+                    "key": str(request["key"]),
+                    "address": int(request.get("address", 0) or 0),
+                    "info": info,
+                })
+            interval = max(0.1, float(interval or 0.4))
+        except (TypeError, ValueError):
+            return
+        with self._layout_lock:
+            keys = {item["key"] for item in cleaned}
+            old = {item["key"] for item in self._layout_requests}
+            self._layout_requests = cleaned
+            self._layout_interval = interval
+            self._layout_forced = True
+            if old - keys:
+                for stale in old - keys:
+                    self._layout_cache.pop(stale, None)
+                    self._layout_failed.pop(stale, None)
+
+    def _peek_layout_requests(self):
+        with self._layout_lock:
+            return list(self._layout_requests)
+
+    def _layout_read_openocd(self, sock, address, size):
+        response = self._openocd_request(sock, f"mdb 0x{int(address):x} {int(size)}")
+        text = str(response or "")
+        if "ERROR" in text.upper() or ":" not in text:
+            raise runtime_objects.LayoutReadError("OpenOCD layout read failed")
+        values = []
+        for line in text.splitlines():
+            if ":" in line:
+                try:
+                    values.extend(int(token, 16) & 0xFF for token in line.split(":", 1)[1].split())
+                except ValueError as exc:
+                    raise runtime_objects.LayoutReadError("OpenOCD layout data invalid") from exc
+        if len(values) < int(size):
+            raise runtime_objects.LayoutReadError("OpenOCD layout read returned too few bytes")
+        return bytes(values[:int(size)])
+
+    def _layout_read_jlink(self, link, address, size):
+        try:
+            with self.jlink_lock:
+                values = link.memory_read8(int(address), int(size))
+            if not values or len(values) < int(size):
+                raise runtime_objects.LayoutReadError("J-Link layout read returned too few bytes")
+            return bytes(int(value) & 0xFF for value in values[:int(size)])
+        except runtime_objects.LayoutReadError:
+            raise
+        except Exception as exc:
+            raise runtime_objects.LayoutReadError(str(exc)) from exc
+
+    def _process_layout_requests(self, openocd_sock=None, jlink_link=None):
+        requests = self._peek_layout_requests()
+        with self._layout_lock:
+            forced = self._layout_forced
+            self._layout_forced = False
+            interval = self._layout_interval
+        self._layout_next_run = time.monotonic() + interval
+        if not requests:
+            return
+        budget_deadline = time.monotonic() + 0.035
+        for request in requests:
+            if time.monotonic() >= budget_deadline:
+                break
+            key = request["key"]
+            address = request["address"]
+            info = request["info"]
+            cache = self._layout_cache.get(key)
+            if (cache is not None and not forced and cache.get("address") == address
+                    and cache.get("kind") == info.get("kind")):
+                read_fn = None
+            calls = [0]
+            deadline = min(budget_deadline, time.monotonic() + 0.02)
+
+            def read(mem_address, size, _calls=calls, _deadline=deadline):
+                calls[0] += 1
+                if time.monotonic() >= _deadline or _calls[0] > 96:
+                    raise runtime_objects.LayoutReadError("layout scan timed out")
+                if openocd_sock is not None:
+                    return self._layout_read_openocd(openocd_sock, mem_address, size)
+                if jlink_link is not None:
+                    return self._layout_read_jlink(jlink_link, mem_address, size)
+                raise runtime_objects.LayoutReadError("调试后端不可用")
+
+            try:
+                if cache is not None and cache.get("address") == address and cache.get("kind") == info.get("kind"):
+                    try:
+                        signature = runtime_objects.quick_layout_signature(info, address, read)
+                        if signature == cache.get("signature"):
+                            self._layout_failed.pop(key, None)
+                            continue
+                    except runtime_objects.LayoutReadError:
+                        signature = None
+                result = runtime_objects.scan_layout(info, address, read, deadline)
+                signature = result.get("signature")
+                cache_entry = {
+                    "address": address, "kind": info.get("kind"),
+                    "signature": signature, "result": result,
+                }
+                self._layout_cache[key] = cache_entry
+                self._layout_failed.pop(key, None)
+                self.layout_signal.emit({
+                    "key": key, "ok": True,
+                    "children": result.get("children", []),
+                    "note": result.get("note", ""),
+                    "signature": signature,
+                })
+            except runtime_objects.LayoutReadError as exc:
+                error_text = str(exc)
+                if self._layout_failed.get(key) == error_text:
+                    continue
+                self._layout_failed[key] = error_text
+                self.layout_signal.emit({
+                    "key": key, "ok": False, "children": [],
+                    "error": error_text, "note": "",
+                })
+            except Exception as exc:
+                error_text = str(exc)
+                if self._layout_failed.get(key) == error_text:
+                    continue
+                self._layout_failed[key] = error_text
+                self.layout_signal.emit({
+                    "key": key, "ok": False, "children": [],
+                    "error": error_text, "note": "",
+                })
 
     def _snapshot_table_requests(self):
         with self._table_lock:
@@ -2173,6 +2317,22 @@ class HighSpeedSamplingWorker(QThread):
                                 },
                                 {key for key, _address, _size in attempted_table},
                             )
+                if (self._layout_requests and time.monotonic() >= self._layout_next_run):
+                    try:
+                        pending_layouts = self._peek_layout_requests()
+                    except Exception:
+                        pending_layouts = []
+                    if pending_layouts:
+                        try:
+                            if openocd_mode:
+                                if s is None or not self.is_link_alive:
+                                    s = self._openocd_connect()
+                                self._process_layout_requests(openocd_sock=s)
+                            else:
+                                self._process_layout_requests(jlink_link=self.jlink)
+                        except Exception:
+                            pass
+
                 if len(local_batch) >= 512 or (t_now - last_flush_time > 0.025):
                     if self.running and local_batch:
                         self._emit_or_buffer(local_batch)

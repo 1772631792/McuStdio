@@ -120,6 +120,9 @@ class _WindowElfMixin:
             self.container_states = {}
             self._container_signatures = {}
             self._runtime_types = {}
+            self.runtime_layouts = {}
+            self._runtime_layout_requests = {}
+            self._runtime_items = {}
             self._last_good_table_values = {}
 
             for tree in self.debug_trees.values():
@@ -214,6 +217,8 @@ class _WindowElfMixin:
     @staticmethod
     def decode_value(data, info):
         size, encoding, kind = len(data), int(info.get("encoding", 0) or 0), info.get("kind")
+        if kind == "string_bytes":
+            return bytes(data).decode("utf-8", errors="replace")
         bit_size = int(info.get("bit_size", 0) or 0)
         if bit_size:
             raw = int.from_bytes(data, "little")

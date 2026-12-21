@@ -145,6 +145,10 @@ class _WindowLifecycleMixin:
         self.container_states = {}
         self._container_signatures = {}
         self._runtime_types = {}
+        self.runtime_layouts = {}
+        self._runtime_layout_requests = {}
+        self._runtime_items = {}
+        self._runtime_node_counter = 0
         self._table_retry_scheduled = False
         self.low_speed_round_robin_offset = 0
         try:

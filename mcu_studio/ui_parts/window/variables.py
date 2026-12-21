@@ -94,15 +94,25 @@ class _WindowVariablesMixin:
         is_pointer = bool(
             isinstance(pointer_info, dict) and pointer_info.get("kind") == "pointer"
         )
-        container_info = (
+        runtime_meta = item.data(0, self.RUNTIME_NODE_ROLE)
+        runtime_value_meta = item.data(0, self.RUNTIME_VALUE_ROLE)
+        runtime_info = None
+        if isinstance(runtime_meta, dict):
+            runtime_info = runtime_type_by_key(self, runtime_meta.get("info_id"))
+        elf_type_info = (
             self.type_info_for_path(path)
             if not isinstance(pointer_meta, dict)
             and not isinstance(container_child_meta, dict)
+            and not isinstance(runtime_meta, dict)
+            and not isinstance(runtime_value_meta, dict)
             else None
         )
         is_stl_container = bool(
-            isinstance(container_info, dict)
-            and container_info.get("kind") == "stl_vector"
+            isinstance(runtime_info, dict)
+            and runtime_info.get("kind") in DYNAMIC_KINDS
+        ) or bool(
+            isinstance(elf_type_info, dict)
+            and elf_type_info.get("kind") in (DYNAMIC_KINDS - {"pointer"})
         )
         slider_key = self._inline_slider_key(tree, path)
         has_inline_slider = bool(slider_key and slider_key in self.inline_slider_states)
@@ -114,6 +124,7 @@ class _WindowVariablesMixin:
         slider_restore_action = None
         pointer_action = None
         container_action = None
+        runtime_action = None
         if not is_container:
             channel_menu = menu.addMenu("添加到波形通道")
             for channel_idx, title in enumerate(("CH1", "CH2", "CH3")):
@@ -171,10 +182,11 @@ class _WindowVariablesMixin:
             menu.addSeparator()
 
         if is_stl_container:
-            container_action = menu.addAction(
-                "收起容器内容（只读）"
-                if item.data(0, self.CONTAINER_EXPANDED_ROLE)
-                else "展开容器内容（只读）"
+            runtime_requests = getattr(self, "_runtime_layout_requests", {}) or {}
+            node_key = runtime_meta.get("key") if isinstance(runtime_meta, dict) else None
+            expanded = bool(node_key and node_key in runtime_requests)
+            runtime_action = menu.addAction(
+                "收起容器/对象内容（只读）" if expanded else "展开容器/对象内容（只读）"
             )
         history_action = menu.addAction("清空历史采样数据…")
         m_del = menu.addAction("删除整组变量及其子成员")
@@ -192,6 +204,8 @@ class _WindowVariablesMixin:
             self.toggle_pointer_expansion(tree, item, path)
         elif container_action is not None and act == container_action:
             self.toggle_container_expansion(tree, item, path)
+        elif runtime_action is not None and act == runtime_action:
+            self.toggle_runtime_expansion(tree, item, path)
         elif act == m_del:
             root_item = item
             while root_item.parent(): root_item = root_item.parent()
@@ -401,6 +415,82 @@ class _WindowVariablesMixin:
         if isinstance(signatures, dict):
             signatures.pop((path, id(item)), None)
         item.setExpanded(True)
+        if hasattr(self, "_schedule_table_retry"):
+            self._schedule_table_retry(0)
+
+
+    def _runtime_address_for_path(self, path):
+        try:
+            for row in self.db.get_all_vars():
+                if row[0] == path:
+                    address = self.resolve_saved_variable_address(path, row[2], row[3])
+                    if address is not None:
+                        return int(address)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return int(self.elf_db.resolve(path)[0])
+        except Exception:  # noqa: BLE001
+            return None
+
+    def toggle_runtime_expansion(self, tree, item, path):
+        """Toggle a read-only STL/pointer runtime layout scanned by the worker."""
+        meta = item.data(0, self.RUNTIME_NODE_ROLE)
+        requests = getattr(self, "_runtime_layout_requests", None)
+        if not isinstance(requests, dict):
+            requests = {}
+            self._runtime_layout_requests = requests
+        layouts = getattr(self, "runtime_layouts", None)
+        if not isinstance(layouts, dict):
+            layouts = {}
+            self.runtime_layouts = layouts
+        items_by_key = getattr(self, "_runtime_items", None)
+        if not isinstance(items_by_key, dict):
+            items_by_key = {}
+            self._runtime_items = items_by_key
+        if isinstance(meta, dict) and meta.get("key") in requests:
+            root_key = str(meta.get("key"))
+            doomed = [name for name in list(requests)
+                      if name == root_key or name.startswith(root_key + "/")]
+            for name in doomed:
+                requests.pop(name, None)
+                layouts.pop(name, None)
+                for node_item in list(items_by_key.get(name, [])):
+                    try:
+                        while node_item.childCount():
+                            child = node_item.takeChild(0)
+                            del child
+                        node_item.setToolTip(2, "")
+                        node_item.setText(2, "{展开查看}")
+                    except RuntimeError:
+                        pass
+                items_by_key.pop(name, None)
+            self._sync_runtime_layout_requests()
+            return
+        if isinstance(meta, dict):
+            key = meta.get("key")
+            address = int(meta.get("address", 0) or 0)
+            info = runtime_type_by_key(self, meta.get("info_id"))
+        else:
+            info = self.type_info_for_path(path)
+            address = self._runtime_address_for_path(path)
+            counter = int(getattr(self, "_runtime_node_counter", 0)) + 1
+            self._runtime_node_counter = counter
+            key = f"rt:{id(item)}:{counter}:{path}"
+            if isinstance(info, dict) and address is not None:
+                item.setData(0, self.RUNTIME_NODE_ROLE, {
+                    "key": key, "address": int(address),
+                    "info_id": register_runtime_type(self, info),
+                })
+        if not isinstance(info, dict) or not key or address is None:
+            return
+        bucket = items_by_key.setdefault(key, [])
+        if item not in bucket:
+            bucket.append(item)
+        requests[key] = {"key": key, "address": int(address), "info": info}
+        item.setText(2, "{展开读取中...}")
+        item.setExpanded(True)
+        self._sync_runtime_layout_requests()
         if hasattr(self, "_schedule_table_retry"):
             self._schedule_table_retry(0)
 
@@ -729,6 +819,10 @@ class _WindowVariablesMixin:
         if isinstance(item.data(0, self.POINTER_CHILD_ROLE), dict):
             return
         if isinstance(item.data(0, self.CONTAINER_CHILD_ROLE), dict):
+            return
+        if isinstance(item.data(0, self.RUNTIME_NODE_ROLE), dict):
+            return
+        if isinstance(item.data(0, self.RUNTIME_VALUE_ROLE), dict):
             return
         type_info = self.type_info_for_path(path)
         if type_info is not None and (

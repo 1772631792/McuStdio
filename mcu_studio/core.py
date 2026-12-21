@@ -1096,6 +1096,7 @@ class ElfDatabase:
         self.allocated_ranges = []
         self.readable_ranges = []
         self.writable_ranges = []
+        self.pointer_size = 4
 
     @staticmethod
     def _text(value, default=""):
@@ -1116,6 +1117,78 @@ class ElfDatabase:
                 if len(ops) == 1 and ops[0].op_name == "DW_OP_plus_uconst": return int(ops[0].args[0])
             except Exception: pass
         return 0
+
+    @staticmethod
+    def _find_nested_member(entries, wanted, base=0):
+        for entry in entries or ():
+            entry_type = entry.get("type")
+            entry_offset = base + int(entry.get("offset", 0) or 0)
+            if entry.get("name") == wanted:
+                return entry_offset, entry_type
+            if (isinstance(entry_type, dict)
+                    and entry_type.get("kind") in ("struct", "union")):
+                found = ElfDatabase._find_nested_member(
+                    entry_type.get("members", ()), wanted, entry_offset
+                )
+                if found is not None:
+                    return found
+        return None
+
+    @classmethod
+    def _type_align(cls, info):
+        if not isinstance(info, dict):
+            return 1
+        kind = info.get("kind")
+        if kind in ("scalar", "enum", "pointer"):
+            size = int(info.get("storage_size") or info.get("size") or 1)
+            return min(max(1, size), 8)
+        if kind == "stl_ptr":
+            return int(info.get("pointer_size", 4) or 4)
+        if kind in ("stl_string", "stl_vector", "stl_list", "stl_tree", "stl_unordered", "stl_deque"):
+            return int(info.get("pointer_size", 4) or 4)
+        if kind in ("struct", "union"):
+            aligns = [
+                cls._type_align(member.get("type"))
+                for member in info.get("members", ())
+            ]
+            return max(aligns) if aligns else 1
+        if kind == "array":
+            return cls._type_align(info.get("element"))
+        if kind == "stl_tuple":
+            aligns = [cls._type_align(item) for item in info.get("elements", ())]
+            return max(aligns) if aligns else 1
+        return 1
+
+    @staticmethod
+    def _align_up(value, alignment):
+        alignment = max(1, int(alignment or 1))
+        return (int(value) + alignment - 1) // alignment * alignment
+
+    @staticmethod
+    def _find_allocator_value_type(template_params):
+        for param in reversed(list(template_params or ())):
+            if not isinstance(param, dict):
+                continue
+            nested = param.get("template_params") or ()
+            if nested and isinstance(nested[0], dict):
+                first = nested[0]
+                if first.get("kind") in ("struct", "union") and first.get("members"):
+                    return first
+        return None
+
+    @staticmethod
+    def _find_template_class(template_params, name_part):
+        stack = list(template_params or ())
+        seen = set()
+        while stack:
+            current = stack.pop()
+            if not isinstance(current, dict) or id(current) in seen:
+                continue
+            seen.add(id(current))
+            if name_part in str(current.get("name", "")):
+                return current
+            stack.extend(current.get("template_params") or ())
+        return None
 
     def _bitfield_member(self, child, member_type, byte_offset):
         """Attach bitfield extraction metadata to a copied member type."""
@@ -1191,6 +1264,7 @@ class ElfDatabase:
             direct_members = []
             base_members = []
             template_params = []
+            base_template_params = []
             for child in die.iter_children():
                 if (child.tag in ("DW_TAG_template_type_param", "DW_TAG_template_type_parameter")
                         and "DW_AT_type" in child.attributes):
@@ -1198,8 +1272,22 @@ class ElfDatabase:
                         self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
                     )
                     continue
+                if child.tag in ("DW_TAG_GNU_template_parameter_pack",
+                                 "DW_TAG_template_parameter_pack"):
+                    for pack_child in child.iter_children():
+                        if (pack_child.tag in ("DW_TAG_template_type_param",
+                                               "DW_TAG_template_type_parameter")
+                                and "DW_AT_type" in pack_child.attributes):
+                            template_params.append(
+                                self._parse_type(
+                                    pack_child.get_DIE_from_attribute("DW_AT_type")
+                                )
+                            )
+                    continue
                 if child.tag == "DW_TAG_inheritance" and "DW_AT_type" in child.attributes:
                     base_type = self._parse_type(child.get_DIE_from_attribute("DW_AT_type"))
+                    if not base_template_params and base_type.get("template_params"):
+                        base_template_params = list(base_type.get("template_params") or ())
                     base_offset = 0 if kind == "union" else self._member_offset(
                         child.attributes.get("DW_AT_data_member_location")
                     )
@@ -1231,10 +1319,15 @@ class ElfDatabase:
                 seen_names.add(inherited["name"])
                 members.append(inherited)
             parsed = {"kind": kind, "name": name or f"<anonymous {kind}>", "size": size, "members": members}
+            if not template_params and base_template_params:
+                template_params = base_template_params
+            if template_params:
+                parsed["template_params"] = template_params
+            short_name = re.sub(
+                r"^(?:std::(?:__1::|__cxx11::|__debug::)?)", "", name
+            )
             if kind == "struct" and (
-                name.startswith("std::array<")
-                or name.startswith("std::__1::array<")
-                or (name.startswith("array<") and name.endswith(">"))
+                short_name.startswith("array<") and short_name.endswith(">")
             ):
                 elems = next((m for m in members if m["name"] == "_M_elems"), None)
                 elem_type = elems.get("type") if elems else None
@@ -1243,33 +1336,27 @@ class ElfDatabase:
                     parsed["name"] = name
                     parsed["size"] = size or int(elem_type.get("size", 0) or 0)
                     parsed["stl_array"] = True
-            if kind == "struct" and (
-                name.startswith("vector<")
-                or name.startswith("std::vector<")
-                or name.startswith("std::__1::vector<")
-            ):
+            if kind == "struct" and short_name.startswith("vector<"):
                 element_type = template_params[0] if template_params else None
-
-                def find_nested_member(entries, wanted, base=0):
-                    for entry in entries:
-                        entry_offset = base + int(entry.get("offset", 0) or 0)
-                        entry_type = entry.get("type")
-                        if entry.get("name") == wanted:
-                            return entry_offset, entry_type
-                        if (isinstance(entry_type, dict)
-                                and entry_type.get("kind") in ("struct", "union")):
-                            found = find_nested_member(
-                                entry_type.get("members", ()), wanted, entry_offset
-                            )
-                            if found is not None:
-                                return found
-                    return None
-
-                start_field = find_nested_member(members, "_M_start")
-                finish_field = find_nested_member(members, "_M_finish")
-                if (isinstance(element_type, dict) and start_field and finish_field
-                        and isinstance(start_field[1], dict)
-                        and isinstance(finish_field[1], dict)):
+                start_field = self._find_nested_member(members, "_M_start")
+                finish_field = self._find_nested_member(members, "_M_finish")
+                is_bool_vector = bool(
+                    (isinstance(element_type, dict)
+                     and element_type.get("name") == "bool")
+                    or "vector<bool" in name
+                )
+                if is_bool_vector:
+                    parsed = {
+                        "kind": "stl_unsupported",
+                        "name": name,
+                        "size": size,
+                        "reason": "std::vector<bool> 暂不支持展开",
+                    }
+                elif (isinstance(element_type, dict) and start_field and finish_field
+                      and isinstance(start_field[1], dict)
+                      and isinstance(finish_field[1], dict)
+                      and start_field[1].get("kind") == "pointer"
+                      and finish_field[1].get("kind") == "pointer"):
                     pointer_size = int(start_field[1].get("size", 0) or 0)
                     if pointer_size > 0:
                         parsed = {
@@ -1281,6 +1368,273 @@ class ElfDatabase:
                             "finish_offset": finish_field[0],
                             "pointer_size": pointer_size,
                         }
+            if kind == "struct" and (
+                short_name == "string" or short_name.startswith("basic_string<")
+            ):
+                ptr_field = self._find_nested_member(members, "_M_p")
+                length_field = self._find_nested_member(members, "_M_string_length")
+                buffer_field = self._find_nested_member(members, "_M_local_buf")
+                if ptr_field and length_field:
+                    parsed = {
+                        "kind": "stl_string",
+                        "name": name,
+                        "size": size,
+                        "ptr_offset": ptr_field[0],
+                        "pointer_size": int((ptr_field[1] or {}).get("size", 4) or 4),
+                        "length_offset": length_field[0],
+                        "length_size": int((length_field[1] or {}).get("size", 4) or 4),
+                        "buffer_offset": buffer_field[0] if buffer_field else None,
+                        "char_size": 1,
+                    }
+            if kind == "struct" and short_name.startswith("list<"):
+                element_type = template_params[0] if template_params else None
+                node_field = self._find_nested_member(members, "_M_node")
+                if isinstance(element_type, dict) and node_field and isinstance(node_field[1], dict):
+                    node_type = node_field[1]
+                    wrapper = [{"name": "node", "offset": 0, "type": node_type}]
+                    next_field = self._find_nested_member(wrapper, "_M_next")
+                    prev_field = self._find_nested_member(wrapper, "_M_prev")
+                    size_field = self._find_nested_member(wrapper, "_M_size")
+                    if next_field and prev_field:
+                        pointer_size = int((next_field[1] or {}).get("size", 4) or 4)
+                        align = self._type_align(element_type)
+                        value_offset = self._align_up(
+                            max(pointer_size, int(prev_field[0]) + pointer_size), align
+                        )
+                        parsed = {
+                            "kind": "stl_list",
+                            "name": name,
+                            "size": size,
+                            "element": element_type,
+                            "sentinel_offset": node_field[0],
+                            "next_offset": next_field[0],
+                            "prev_offset": prev_field[0],
+                            "value_offset": value_offset,
+                            "pointer_size": pointer_size,
+                            "size_field_offset": (
+                                node_field[0] + size_field[0] if size_field else None
+                            ),
+                            "size_field_size": (
+                                int((size_field[1] or {}).get("size", 4) or 4)
+                                if size_field else 4
+                            ),
+                        }
+            if kind == "struct" and (
+                short_name.startswith(("map<", "multimap<", "set<", "multiset<"))
+            ):
+                header_field = self._find_nested_member(members, "_M_header")
+                node_count_field = self._find_nested_member(members, "_M_node_count")
+                if header_field and isinstance(header_field[1], dict):
+                    wrapper = [{"name": "header", "offset": 0, "type": header_field[1]}]
+                    parent_field = self._find_nested_member(wrapper, "_M_parent")
+                    left_field = self._find_nested_member(wrapper, "_M_left")
+                    right_field = self._find_nested_member(wrapper, "_M_right")
+                    if parent_field and left_field and right_field:
+                        pointer_size = int((parent_field[1] or {}).get("size", 4) or 4)
+                        is_map = short_name.startswith(("map<", "multimap<"))
+                        value_type = (
+                            self._find_allocator_value_type(template_params)
+                            if is_map else None
+                        )
+                        if value_type is None and is_map and len(template_params) >= 2:
+                            key_type, mapped_type = template_params[0], template_params[1]
+                            offset = self._align_up(
+                                int(key_type.get("size", 4) or 4),
+                                self._type_align(mapped_type),
+                            )
+                            value_type = {
+                                "kind": "struct",
+                                "name": f"pair<{type_label(key_type)}, {type_label(mapped_type)}>",
+                                "size": offset + int(mapped_type.get("size", 0) or 0),
+                                "members": [
+                                    {"name": "first", "offset": 0, "type": key_type},
+                                    {"name": "second", "offset": offset, "type": mapped_type},
+                                ],
+                            }
+                        if value_type is None and not is_map and template_params:
+                            value_type = template_params[0]
+                        if isinstance(value_type, dict):
+                            value_align = self._type_align(value_type)
+                            parsed = {
+                                "kind": "stl_tree",
+                                "name": name,
+                                "size": size,
+                                "header_offset": header_field[0],
+                                "parent_offset": parent_field[0],
+                                "left_offset": left_field[0],
+                                "right_offset": right_field[0],
+                                "node_count_offset": node_count_field[0] if node_count_field else None,
+                                "node_value_offset": self._align_up(
+                                    4 + 3 * pointer_size, value_align
+                                ),
+                                "value_type": value_type,
+                                "pointer_size": pointer_size,
+                            }
+            if kind == "struct" and (
+                short_name.startswith((
+                    "unordered_map<", "unordered_multimap<",
+                    "unordered_set<", "unordered_multiset<",
+                ))
+            ):
+                buckets_field = self._find_nested_member(members, "_M_buckets")
+                bucket_count_field = self._find_nested_member(members, "_M_bucket_count")
+                before_field = self._find_nested_member(members, "_M_before_begin")
+                count_field = self._find_nested_member(members, "_M_element_count")
+                if buckets_field and bucket_count_field and before_field and count_field:
+                    pointer_size = int((buckets_field[1] or {}).get("size", 4) or 4)
+                    before_type = before_field[1]
+                    nxt_field = None
+                    if isinstance(before_type, dict):
+                        nxt_field = self._find_nested_member(
+                            [{"name": "before", "offset": 0, "type": before_type}],
+                            "_M_nxt",
+                        )
+                    node_type = self._find_template_class(template_params, "_Hash_node")
+                    value_type = None
+                    cache_hash = False
+                    if isinstance(node_type, dict):
+                        node_params = node_type.get("template_params") or ()
+                        if node_params and isinstance(node_params[0], dict):
+                            value_type = node_params[0]
+                        cache_hash = bool(re.search(r",\s*true\s*>$", str(node_type.get("name", ""))))
+                    if value_type is None:
+                        is_map = short_name.startswith("unordered_map<") or short_name.startswith("unordered_multimap<")
+                        if is_map and len(template_params) >= 2:
+                            key_type, mapped_type = template_params[0], template_params[1]
+                            offset = self._align_up(
+                                int(key_type.get("size", 4) or 4),
+                                self._type_align(mapped_type),
+                            )
+                            value_type = {
+                                "kind": "struct",
+                                "name": f"pair<{type_label(key_type)}, {type_label(mapped_type)}>",
+                                "size": offset + int(mapped_type.get("size", 0) or 0),
+                                "members": [
+                                    {"name": "first", "offset": 0, "type": key_type},
+                                    {"name": "second", "offset": offset, "type": mapped_type},
+                                ],
+                            }
+                        elif template_params:
+                            value_type = template_params[0]
+                    if isinstance(value_type, dict):
+                        value_align = self._type_align(value_type)
+                        parsed = {
+                            "kind": "stl_unordered",
+                            "name": name,
+                            "size": size,
+                            "buckets_offset": buckets_field[0],
+                            "bucket_count_offset": bucket_count_field[0],
+                            "before_begin_offset": before_field[0],
+                            "next_offset": (
+                                before_field[0] + nxt_field[0] if nxt_field else before_field[0]
+                            ),
+                            "node_count_offset": count_field[0],
+                            "node_value_offset": self._align_up(
+                                pointer_size + (pointer_size if cache_hash else 0),
+                                value_align,
+                            ),
+                            "value_type": value_type,
+                            "pointer_size": pointer_size,
+                            "cache_hash_code": cache_hash,
+                        }
+            if kind == "struct" and short_name.startswith("deque<"):
+                element_type = template_params[0] if template_params else None
+                start_field = self._find_nested_member(members, "_M_start")
+                finish_field = self._find_nested_member(members, "_M_finish")
+                if isinstance(element_type, dict) and start_field and finish_field:
+                    start_type, finish_type = start_field[1], finish_field[1]
+                    if isinstance(start_type, dict) and isinstance(finish_type, dict):
+                        s_wrap = [{"name": "it", "offset": 0, "type": start_type}]
+                        f_wrap = [{"name": "it", "offset": 0, "type": finish_type}]
+                        s_cur = self._find_nested_member(s_wrap, "_M_cur")
+                        s_first = self._find_nested_member(s_wrap, "_M_first")
+                        s_last = self._find_nested_member(s_wrap, "_M_last")
+                        s_node = self._find_nested_member(s_wrap, "_M_node")
+                        f_cur = self._find_nested_member(f_wrap, "_M_cur")
+                        if s_cur and s_first and s_last and s_node and f_cur:
+                            element_size = max(1, int(element_type.get("size", 0) or 0))
+                            pointer_size = int((s_cur[1] or {}).get("size", 4) or 4)
+                            block_size = max(1, 512 // element_size) if element_size < 512 else 1
+                            parsed = {
+                                "kind": "stl_deque",
+                                "name": name,
+                                "size": size,
+                                "element": element_type,
+                                "element_size": element_size,
+                                "pointer_size": pointer_size,
+                                "block_size": block_size,
+                                "start_offset": start_field[0],
+                                "finish_offset": finish_field[0],
+                                "iter_cur_offset": s_cur[0],
+                                "iter_first_offset": s_first[0],
+                                "iter_last_offset": s_last[0],
+                                "iter_node_offset": s_node[0],
+                                "finish_cur_offset": finish_field[0] + f_cur[0],
+                            }
+            if kind == "struct" and short_name.startswith(
+                ("unique_ptr<", "shared_ptr<", "weak_ptr<")
+            ):
+                element_type = template_params[0] if template_params else None
+                if isinstance(element_type, dict):
+                    if short_name.startswith("unique_ptr<"):
+                        pointer_offset = 0
+                    else:
+                        ptr_field = self._find_nested_member(members, "_M_ptr")
+                        pointer_offset = ptr_field[0] if ptr_field else 0
+                    parsed = {
+                        "kind": "stl_ptr",
+                        "name": name,
+                        "size": size,
+                        "element": element_type,
+                        "pointer_offset": pointer_offset,
+                        "pointer_size": getattr(self, "pointer_size", 4) or 4,
+                    }
+            if kind == "struct" and short_name.startswith("optional<"):
+                element_type = template_params[0] if template_params else None
+                engaged_field = self._find_nested_member(members, "_M_engaged")
+                payload_field = self._find_nested_member(members, "_M_payload")
+                if isinstance(element_type, dict) and engaged_field:
+                    parsed = {
+                        "kind": "stl_optional",
+                        "name": name,
+                        "size": size,
+                        "element": element_type,
+                        "engaged_offset": engaged_field[0],
+                        "engaged_size": int((engaged_field[1] or {}).get("size", 1) or 1),
+                        "value_offset": payload_field[0] if payload_field else 0,
+                    }
+            if kind == "struct" and short_name.startswith("variant<"):
+                index_field = self._find_nested_member(members, "_M_index")
+                union_field = self._find_nested_member(members, "_M_u")
+                if index_field and template_params:
+                    parsed = {
+                        "kind": "stl_variant",
+                        "name": name,
+                        "size": size,
+                        "alternatives": list(template_params),
+                        "index_offset": index_field[0],
+                        "index_size": int((index_field[1] or {}).get("size", 1) or 1),
+                        "value_offset": union_field[0] if union_field else 0,
+                    }
+            if kind == "struct" and short_name.startswith("tuple<"):
+                elements = list(template_params)
+                if elements:
+                    offsets = []
+                    offset = 0
+                    max_align = 1
+                    for element in elements:
+                        align = self._type_align(element)
+                        offset = self._align_up(offset, align)
+                        offsets.append(offset)
+                        offset += int(element.get("size", 0) or 0)
+                        max_align = max(max_align, align)
+                    parsed = {
+                        "kind": "stl_tuple",
+                        "name": name,
+                        "size": size or self._align_up(offset, max_align),
+                        "elements": elements,
+                        "offsets": offsets,
+                    }
         elif die.tag == "DW_TAG_typedef":
             parsed = dict(referenced()); parsed["name"] = name or type_label(parsed)
         elif die.tag in ("DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type", "DW_TAG_atomic_type"):
@@ -1314,12 +1668,28 @@ class ElfDatabase:
                 self._refresh_type_labels(member.get("type"), seen)
         elif kind == "stl_vector":
             self._refresh_type_labels(info.get("element"), seen)
+        elif kind in (
+            "stl_list", "stl_string", "stl_deque", "stl_optional", "stl_ptr"
+        ):
+            self._refresh_type_labels(info.get("element"), seen)
+        elif kind in ("stl_tree", "stl_unordered"):
+            self._refresh_type_labels(info.get("value_type"), seen)
+        elif kind == "stl_variant":
+            for alternative in info.get("alternatives", ()):
+                self._refresh_type_labels(alternative, seen)
+        elif kind == "stl_tuple":
+            for element in info.get("elements", ()):
+                self._refresh_type_labels(element, seen)
+        elif kind in ("struct", "union") or info.get("template_params"):
+            for parameter in info.get("template_params", ()):
+                self._refresh_type_labels(parameter, seen)
 
     def load(self, path):
         if ELFFile is None: raise RuntimeError(f"缺少 pyelftools：{ELFTOOLS_IMPORT_ERROR}\n请执行 pip install pyelftools")
         symbols, types = {}, {}
         with open(path, "rb") as stream:
             elf = ELFFile(stream)
+            self.pointer_size = 4 if int(elf.elfclass) == 32 else 8
             allocated_ranges = []
             writable_ranges = []
             for section in elf.iter_sections():
@@ -1419,6 +1789,16 @@ class ElfDatabase:
             rest = expression[pos:]
             index_match = re.match(r"^\[(\d+)\]", rest)
             if index_match:
+                if info.get("kind") == "stl_tuple":
+                    index = int(index_match.group(1))
+                    elements = info.get("elements", ())
+                    offsets = info.get("offsets", ())
+                    if not 0 <= index < len(elements):
+                        raise IndexError("tuple 下标越界")
+                    address += int(offsets[index])
+                    info = elements[index]
+                    pos += index_match.end()
+                    continue
                 if info.get("kind") != "array": raise ValueError(f"{expression[:pos]} 不是数组")
                 index, count = int(index_match.group(1)), int(info.get("count", 0))
                 if not 0 <= index < count: raise IndexError("数组下标越界")
@@ -1446,6 +1826,10 @@ class ElfDatabase:
             elif info.get("kind") in ("struct", "union"):
                 for member in info.get("members", []):
                     visit(f"{path}.{member['name']}", addr + int(member["offset"]), member["type"], depth + 1, visited)
+            elif info.get("kind") == "stl_tuple":
+                for index, element in enumerate(info.get("elements", [])):
+                    offset = int((info.get("offsets") or [])[index] if index < len(info.get("offsets") or []) else 0)
+                    visit(f"{path}[{index}]", addr + offset, element, depth + 1, visited)
         visit(root, address, root_info, 0, set())
         return records
 

@@ -52,6 +52,8 @@ class MCUStudioWindow(
     POINTER_CHILD_ROLE = int(Qt.ItemDataRole.UserRole) + 2
     CONTAINER_EXPANDED_ROLE = int(Qt.ItemDataRole.UserRole) + 3
     CONTAINER_CHILD_ROLE = int(Qt.ItemDataRole.UserRole) + 4
+    RUNTIME_NODE_ROLE = int(Qt.ItemDataRole.UserRole) + 5
+    RUNTIME_VALUE_ROLE = int(Qt.ItemDataRole.UserRole) + 6
     variable_write_result = pyqtSignal(str, int, bool, str, object)
     session_closed = pyqtSignal(str)
     # A backend thread wedged inside a vendor DLL call never finishes; retrying

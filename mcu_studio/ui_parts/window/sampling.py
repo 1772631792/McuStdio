@@ -143,9 +143,14 @@ class _WindowSamplingMixin:
                 if source is self.worker else None
             )
             worker.link_lost.connect(self._sampling_link_lost)
+            worker.layout_signal.connect(
+                lambda payload, source=worker: self._handle_runtime_layout(payload)
+                if source is self.worker else None
+            )
             if table_requests:
                 worker.set_table_requests(table_requests, 0.05)
             worker.start()
+            self._sync_runtime_layout_requests()
 
     def _update_sampling_rate(self, hz):
         try:
@@ -483,6 +488,34 @@ class _WindowSamplingMixin:
 
             path = item.data(0, Qt.ItemDataRole.UserRole) or item.text(0)
             v_type = item.text(1)
+            if item.data(0, self.RUNTIME_NODE_ROLE):
+                return
+            runtime_leaf = item.data(0, self.RUNTIME_VALUE_ROLE)
+            if isinstance(runtime_leaf, dict):
+                if not connected:
+                    return
+                layout_key = runtime_leaf.get("layout_key")
+                layout = getattr(self, "runtime_layouts", {}).get(layout_key)
+                if not isinstance(layout, dict) or layout.get("_version") != runtime_leaf.get("layout_version"):
+                    self._schedule_table_retry()
+                    return
+                leaf_info = runtime_type_by_key(self, runtime_leaf.get("info_id"))
+                if not isinstance(leaf_info, dict):
+                    return
+                address = int(runtime_leaf.get("address", 0) or 0)
+                size_value = int(runtime_leaf.get("size", 0) or 0)
+                if size_value <= 0:
+                    return
+                ranges = getattr(self.elf_db, "readable_ranges", None) or ()
+                if ranges and not any(int(lo) <= address and address + size_value <= int(hi) for lo, hi in ranges):
+                    if item.text(2) != "地址越界": item.setText(2, "地址越界")
+                    return
+                read_key = (address, size_value)
+                meta = dict(runtime_leaf)
+                meta["runtime_leaf"] = True
+                display_path = runtime_leaf.get("display_path") or path
+                candidates.append(((t_idx, display_path), (item, read_key, leaf_info, "", cell_widget, meta), (read_key, address, size_value)))
+                return
             if item.data(0, self.CONTAINER_EXPANDED_ROLE):
                 tab_vars = db_vars_by_tab.get(t_idx, {})
                 if path in tab_vars and connected:
@@ -769,6 +802,8 @@ class _WindowSamplingMixin:
 
     @classmethod
     def _format_low_speed_value(cls, data, type_info, v_type):
+        if isinstance(type_info, dict) and type_info.get("kind") == "string_bytes":
+            return bytes(data).decode("utf-8", errors="replace")
         if type_info is not None and scalar_size(type_info):
             value = cls.decode_value(data, type_info)
             return f"{value:.4f}" if isinstance(value, float) else str(value)
@@ -784,6 +819,113 @@ class _WindowSamplingMixin:
         self._apply_table_results(results, error, clear_pending=True)
         if error:
             self._handle_backend_connection_lost(error)
+
+    def _sync_runtime_layout_requests(self):
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return
+        try:
+            worker.set_layout_requests(
+                list(getattr(self, "_runtime_layout_requests", {}).values()), 0.4
+            )
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _render_runtime_layout_children(self, item, key, payload, version):
+        try:
+            if item.treeWidget() is None:
+                return
+            parent_path = item.data(0, Qt.ItemDataRole.UserRole) or key
+            while item.childCount():
+                child = item.takeChild(0)
+                del child
+        except RuntimeError:
+            return
+        requests = getattr(self, "_runtime_layout_requests", None)
+        layouts = getattr(self, "runtime_layouts", None)
+        removed = False
+        if isinstance(requests, dict):
+            prefix = key + "/"
+            for stale in [name for name in list(requests) if name.startswith(prefix)]:
+                requests.pop(stale, None)
+                if isinstance(layouts, dict): layouts.pop(stale, None)
+                getattr(self, "_runtime_items", {}).pop(stale, None)
+                removed = True
+        if not payload.get("ok"):
+            error_text = str(payload.get("error") or "读取失败")
+            placeholder = QTreeWidgetItem(["(不可用)", "", error_text])
+            item.addChild(placeholder)
+            item.setToolTip(2, error_text)
+            item.setText(2, "{不可用}")
+            if removed: self._sync_runtime_layout_requests()
+            return
+        children = payload.get("children") or []
+        note = str(payload.get("note") or "")
+        if not children:
+            placeholder = QTreeWidgetItem(["(空)", "", note or "—"])
+            item.addChild(placeholder)
+            item.setExpanded(True)
+            item.setToolTip(2, note)
+            item.setText(2, "{空}")
+            if removed: self._sync_runtime_layout_requests()
+            return
+        for index, desc in enumerate(children):
+            if not isinstance(desc, dict):
+                continue
+            info = desc.get("info") or {}
+            label = str(desc.get("label") or f"[{index}]")
+            address = int(desc.get("address", 0) or 0)
+            size = int(desc.get("size", 0) or 0)
+            info_id = register_runtime_type(self, info)
+            type_text = type_label(info) if isinstance(info, dict) else ""
+            display_path = f"{parent_path}/{label}"
+            dynamic = bool(desc.get("dynamic"))
+            child = QTreeWidgetItem(
+                [label, type_text, "{展开查看}" if dynamic else "读取中..."]
+            )
+            child.setData(0, Qt.ItemDataRole.UserRole, display_path)
+            if dynamic:
+                child.setData(0, self.RUNTIME_NODE_ROLE, {
+                    "key": f"{key}/{index}:{label}",
+                    "address": address,
+                    "info_id": info_id,
+                })
+                child.setToolTip(2, "只读运行期对象，右键展开/收起")
+            else:
+                child.setData(0, self.RUNTIME_VALUE_ROLE, {
+                    "address": address, "size": size, "info_id": info_id,
+                    "layout_key": key, "layout_version": version,
+                    "display_path": display_path,
+                })
+            item.addChild(child)
+        try:
+            item.setExpanded(True)
+            item.setToolTip(2, note)
+            item.setText(2, "{已展开}")
+        except RuntimeError:
+            pass
+        if removed:
+            self._sync_runtime_layout_requests()
+
+    def _handle_runtime_layout(self, payload):
+        if not isinstance(payload, dict):
+            return
+        key = payload.get("key")
+        requests = getattr(self, "_runtime_layout_requests", None)
+        if not isinstance(requests, dict) or key not in requests:
+            return
+        layouts = getattr(self, "runtime_layouts", None)
+        if not isinstance(layouts, dict):
+            layouts = {}
+            self.runtime_layouts = layouts
+        previous = layouts.get(key)
+        version = int(previous.get("_version", 0) + 1) if isinstance(previous, dict) else 1
+        stored = dict(payload)
+        stored["_version"] = version
+        layouts[key] = stored
+        for item in list(getattr(self, "_runtime_items", {}).get(key, [])):
+            self._render_runtime_layout_children(item, key, stored, version)
+        self._schedule_table_retry(0)
 
     def _apply_table_results(self, results, error="", clear_pending=False, attempted=None):
         pending = self.low_speed_pending
@@ -829,6 +971,11 @@ class _WindowSamplingMixin:
                 cell_widget = tree.itemWidget(item, 2)
                 data = results.get(read_key)
                 cache_key = (tab_index, path)
+                if isinstance(pointer_meta, dict) and pointer_meta.get("runtime_leaf"):
+                    layout = getattr(self, "runtime_layouts", {}).get(pointer_meta.get("layout_key"))
+                    if not isinstance(layout, dict) or layout.get("_version") != pointer_meta.get("layout_version"):
+                        self._schedule_table_retry()
+                        continue
                 if isinstance(pointer_meta, dict) and pointer_meta.get("container_descriptor"):
                     if data is not None:
                         self._apply_container_descriptor(

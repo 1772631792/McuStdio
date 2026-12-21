@@ -14,7 +14,7 @@
    #include "mcu_hs_capture.h"
 
    volatile mcu_hs_capture_t mcu_hs_capture __attribute__((used));
-   static uint32_t hs_capture_ring[2048 * MCU_HS_CAPTURE_MAX_CHANNELS];
+   static uint32_t hs_capture_ring[512];  /* 2 KB in RAM */
    ```
 
 3. 启动时初始化（采样率需与后续定时器中断频率一致）：
@@ -22,7 +22,7 @@
    ```c
    mcu_hs_capture_init(&mcu_hs_capture, hs_capture_ring,
                        sizeof(hs_capture_ring) / sizeof(hs_capture_ring[0]),
-                       8000u);
+                       2000u);
    ```
 
 4. 在 8 kHz 硬件定时器中断里调用：
@@ -47,6 +47,12 @@
 - 最多 4 个同步采样通道，每通道只支持 1/2/4 字节的对齐标量（`uint8/16/32`、
   `int8/16/32`、`float`）；位域、结构体成员可先拆成标量变量或使用轮询模式。
 - 环形缓冲必须使用 `uint32_t` 数组，32 位对齐。
+- **RAM 容量估算（PY32F002A 只有 4 KB SRAM）**：
+  - 单通道 `512` 个 `uint32_t` = 2 KB，缓存时长 = 512 / 采样率：
+    - 2 kHz（间隔 0.5 ms）→ 256 ms
+    - 4 kHz（间隔 0.25 ms）→ 128 ms
+    - 8 kHz（间隔 0.125 ms）→ 64 ms
+  - 4 通道时每个样本占 4 个字，容量 512 字仅 128 个采样点（2 kHz 为 64 ms），想减少溢出就降通道数/采样率或换更大 RAM 的芯片。示例默认用 512 字 + 2 kHz，适配小 RAM 且时间间隔稳定 0.5 ms。
 - 工具会检测环形溢出（`write_seq` 超过容量）并跳过已被覆盖的旧样本，优先
   保证时间轴正确；建议容量至少覆盖 100–200 ms（8 kHz 单通道约 800–1600 槽）。
 - 中断里只做变量读取和写环形区，避免浮点运算、阻塞和打印。

@@ -293,6 +293,9 @@ def read_jlink_blocks(jlink, read_blocks):
             packet[channel["ch_idx"]] = decode_sample_value(raw, channel)
     return packet
 
+JLINK_MAX_READ_GAP = 128
+JLINK_MAX_READ_BLOCK_BYTES = 1024
+JLINK_MAX_PLAN_CACHE = 32
 OPENOCD_MAX_BATCH_GROUPS = 8
 OPENOCD_MAX_BATCH_BYTES = 1024
 OPENOCD_MAX_READ_GAP = 32
@@ -490,7 +493,7 @@ class ElfFlashWorker(QThread):
 
     def __init__(self, commander, jlink_dir, elf_path, flash_device, connect_device,
                  skip_if_same=False, connect_speed_khz=4000,
-                 flash_boost_khz=0, parent=None):
+                 flash_boost_khz=0, reset_after_flash=True, parent=None):
         super().__init__(parent)
         self.commander = commander
         self.jlink_dir = jlink_dir
@@ -506,6 +509,7 @@ class ElfFlashWorker(QThread):
             self.flash_boost_khz = max(0, int(flash_boost_khz or 0))
         except (TypeError, ValueError):
             self.flash_boost_khz = 0
+        self.reset_after_flash = bool(reset_after_flash)
 
     def _reconnect_without_reset(self):
         if pylink is None: return None
@@ -568,7 +572,8 @@ class ElfFlashWorker(QThread):
                 success = True
                 message = (
                     "目标内容与 ELF 一致，已跳过擦除和烧录：\n"
-                    f"{self.elf_path}\n\n固件未变化，仅复位运行。"
+                    f"{self.elf_path}\n\n"
+                    + ("固件未变化，仅复位运行。" if self.reset_after_flash else "固件未变化，未复位目标。")
                 )
             else:
                 with tempfile.NamedTemporaryFile(
@@ -579,7 +584,8 @@ class ElfFlashWorker(QThread):
                     # created by an explicitly confirmed Flash button action.
                     script.write("r\n")
                     script.write(f'loadfile "{self.elf_path}"\n')
-                    script.write("r\n")
+                    if self.reset_after_flash:
+                        script.write("r\n")
                     script.write("qc\n")
                 creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                 process_env = os.environ.copy()
@@ -641,7 +647,11 @@ class ElfFlashWorker(QThread):
                         continue
                     success = True
                     used_speed = attempt_speed
-                    message = f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
+                    message = (
+                        f"ELF / AXF 已烧录并复位运行：\n{self.elf_path}"
+                        if self.reset_after_flash else
+                        f"ELF / AXF 已烧录并校验完成（未复位目标）：\n{self.elf_path}"
+                    )
                     reduced = re.search(
                         r"Reduced speed from (\d+)\s*kHz to (\d+)\s*kHz",
                         output,
@@ -673,7 +683,7 @@ class ElfFlashWorker(QThread):
                 link = self._reconnect_without_reset()
             except Exception as exc:
                 message += f"\n\n烧录后非复位重连失败：{exc}"
-            if skipped and link is not None:
+            if skipped and link is not None and self.reset_after_flash:
                 try:
                     link.reset()
                 except Exception as exc:
@@ -687,11 +697,13 @@ class OpenOcdFlashWorker(QThread):
     finished_signal = pyqtSignal(bool, str, bool)
     progress_signal = pyqtSignal(str)
 
-    def __init__(self, config, elf_path, parent=None, skip_if_same=False):
+    def __init__(self, config, elf_path, parent=None, skip_if_same=False,
+                 reset_after_flash=True):
         super().__init__(parent)
         self.config = config
         self.elf_path = elf_path
         self.skip_if_same = bool(skip_if_same)
+        self.reset_after_flash = bool(reset_after_flash)
 
     @staticmethod
     def _flash_stage(line):
@@ -779,7 +791,9 @@ class OpenOcdFlashWorker(QThread):
             stop_managed_openocd(self.config)
             openocd_elf = os.path.abspath(self.elf_path).replace("\\", "/")
             command = [details["executable"], *self.config.get_openocd_args()]
-            program_options = ("preverify " if self.skip_if_same else "") + "verify reset exit"
+            program_options = ("preverify " if self.skip_if_same else "") + (
+                "verify reset exit" if self.reset_after_flash else "verify exit"
+            )
             boost_khz = flash_boost_speed_khz(self.config)
             command.extend(
                 (
@@ -819,10 +833,15 @@ class OpenOcdFlashWorker(QThread):
                 if skipped:
                     message = (
                         "目标内容与 ELF 一致，已跳过擦除和烧录：\n"
-                        f"{self.elf_path}\n\n仅完成校验并复位运行。"
+                        f"{self.elf_path}\n\n"
+                        + ("仅完成校验并复位运行。" if self.reset_after_flash else "仅完成校验（未复位目标）。")
                     )
                 else:
-                    message = f"ELF / AXF 已通过 OpenOCD 烧录、校验并复位运行：\n{self.elf_path}"
+                    message = (
+                        f"ELF / AXF 已通过 OpenOCD 烧录、校验并复位运行：\n{self.elf_path}"
+                        if self.reset_after_flash else
+                        f"ELF / AXF 已通过 OpenOCD 烧录、校验完成（未复位目标）：\n{self.elf_path}"
+                    )
                 clock_match = re.search(r"MCU_FLASH_SPEED=(\d+)", output)
                 if clock_match:
                     clock_khz = int(clock_match.group(1))
@@ -1613,6 +1632,7 @@ class HighSpeedSamplingWorker(QThread):
         self._openocd_scatter_rechecked = False
         self._openocd_scatter_failures = 0
         self._plan_cache = {}
+        self._jlink_plan_cache = {}
         self._consecutive_read_errors = 0
         self._last_warning_text = ""
         self._last_warning_at = 0.0
@@ -1818,16 +1838,27 @@ class HighSpeedSamplingWorker(QThread):
         return bytes_total, commands
 
     def _jlink_blocks_for(self, items):
+        cache_key = tuple((int(address), int(size)) for _key, address, size in items)
+        cache = getattr(self, "_jlink_plan_cache", None)
+        if cache is None:
+            cache = self._jlink_plan_cache = {}
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
         channels = [
             {"ch_idx": index, "addr": address, "width": size}
             for index, (_key, address, size) in enumerate(items)
         ]
-        return build_contiguous_read_blocks(
+        blocks = build_contiguous_read_blocks(
             channels,
-            max_bytes=512,
-            max_gap=16 if self._readable_ranges else 0,
+            max_bytes=JLINK_MAX_READ_BLOCK_BYTES,
+            max_gap=JLINK_MAX_READ_GAP if self._readable_ranges else 0,
             allowed_ranges=self._readable_ranges,
         )
+        if len(cache) >= JLINK_MAX_PLAN_CACHE:
+            cache.clear()
+        cache[cache_key] = blocks
+        return blocks
 
     def _jlink_plan_cost(self, items):
         budget_bytes = 0

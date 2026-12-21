@@ -30,6 +30,7 @@
 
 ## V2.5.8 重点更新
 
+- **原生 J-Link 读取优化与烧录复位选项**：合并相邻可读段、跨段合并窗口 128 B / 单块 1024 B 并缓存读取计划，16 路分散变量实测约 143→496 Hz；登录页新增“烧录后复位并运行 MCU”（默认勾选），可关闭以烧录校验后不复位目标。
 - **ELF 变量提取更稳**：以 ELF 符号表为主、DWARF 补类型，支持 `static volatile` 本地变量、编译器重命名符号（`name.4` / `_ZL...`）、DWARF5 `DW_OP_addrx`、按 `DW_AT_decl_file` 归属源文件与重名区分；新增解析预算/诊断、函数符号表与地址行表查询；无 DWARF 位置时按地址/名称回退并按符号大小推断基础类型。
 - **C++ / STL 类型支持增强**：支持 C++ `class`/继承、引用、位域、`std::array`、`std::tuple/pair/optional/variant`、`unique_ptr/shared_ptr/weak_ptr`，以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`；多态对象指针可按虚表/RTTI 识别实际动态类型，位域、指针和容器展开均为只读，不影响原有写入保护。
 - **多层指针与 STL 运行期展开**：指针可逐层展开链式结构（如 `ptr->next->next`），每层读取后复验描述符，指针变化自动丢弃旧值并重试；STL 容器/智能指针右键“展开容器/对象内容（只读）”，由采样 worker 在后台按预算缓存布局（链表/红黑树/哈希链/deque 等），结构变化时自动复验重建，叶子值继续走批量读取，带超时、循环引用、地址范围和行数上限保护。

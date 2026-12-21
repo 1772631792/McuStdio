@@ -294,6 +294,7 @@ class _WindowBackendMixin:
         self.pending_flash_args = (
             commander, jlink_dir, elf_path, device, self.config.jlink_connect_device,
             skip_if_same, speed_khz, boost_khz,
+            bool(getattr(self.config, "reset_after_flash", True)),
         )
         if old_link:
             self._close_native_link_async(old_link, next_action="flash")
@@ -328,7 +329,8 @@ class _WindowBackendMixin:
         self.tcl_socket = None
         self.openocd_link_alive = False
         self.openocd_flash_worker = OpenOcdFlashWorker(
-            self.config, elf_path, self, skip_if_same=skip_if_same
+            self.config, elf_path, self, skip_if_same=skip_if_same,
+            reset_after_flash=bool(getattr(self.config, "reset_after_flash", True)),
         )
         self.openocd_flash_worker.finished_signal.connect(self.handle_openocd_flash_finished)
         self.openocd_flash_worker.progress_signal.connect(self._handle_openocd_flash_progress)

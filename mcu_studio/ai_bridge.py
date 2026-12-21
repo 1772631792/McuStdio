@@ -552,6 +552,43 @@ def _cmd_status(window):
     }
 
 
+def _cmd_elf_lookup(window, body):
+    database = getattr(window, "elf_db", None)
+    if database is None:
+        return {"loaded": False, "error": "ELF/AXF not loaded"}
+    result = {
+        "loaded": True,
+        "elf_path": getattr(window.config, "elf_path", ""),
+        "variable_count": len(getattr(database, "types", {}) or {}),
+        "function_count": len(getattr(database, "functions", []) or []),
+        "line_entry_count": len(getattr(database, "line_entries", []) or []),
+        "diagnostics": list(getattr(database, "diagnostics", []) or [])[:50],
+    }
+    address = body.get("address")
+    if address is not None:
+        address_int = _parse_address(address)
+        function = None
+        line = None
+        if hasattr(database, "lookup_function"):
+            function = database.lookup_function(address_int)
+        if hasattr(database, "address_to_line"):
+            line = database.address_to_line(address_int)
+        result.update({
+            "address": hex(address_int),
+            "function": function,
+            "line": line,
+        })
+    name = body.get("name") or body.get("function")
+    if name:
+        needle = str(name).casefold()
+        matches = [
+            item for item in (getattr(database, "functions", []) or [])
+            if needle in str(item.get("name", "")).casefold()
+        ]
+        result["functions"] = matches[:50]
+    return result
+
+
 def _cmd_variables(window):
     result = []
     for name, v_type, offset, base_var, tab_idx in window.db.get_all_vars():
@@ -870,6 +907,9 @@ def _api_documentation(bridge):
             "POST /sampling/rate": "{hz: 1..8000}",
             "POST /session/connect": "{}",
             "POST /session/disconnect": "{}",
+            "POST /elf/lookup": (
+                "{address?} or {name?}: resolve function/line info and ELF diagnostics"
+            ),
             "POST /flash": "{elf_path?} flash via current backend",
             "POST /reset": "{} reset and reconnect",
             "POST /export/csv": (
@@ -1291,6 +1331,8 @@ class AiBridge:
             return self.dispatch(lambda: _cmd_connect(window))
         if method == "POST" and path == "/session/disconnect":
             return self.dispatch(lambda: _cmd_disconnect(window))
+        if method == "POST" and path == "/elf/lookup":
+            return self.dispatch(lambda: _cmd_elf_lookup(window, body))
         if method == "POST" and path == "/flash":
             return self.dispatch(lambda: _cmd_flash(window, body))
         if method == "POST" and path == "/reset":

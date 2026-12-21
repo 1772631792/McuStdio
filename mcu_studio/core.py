@@ -1182,6 +1182,9 @@ class ElfDatabase:
     def _type_align(cls, info):
         if not isinstance(info, dict):
             return 1
+        explicit = int(info.get("align", 0) or 0)
+        if explicit > 0:
+            return explicit
         kind = info.get("kind")
         if kind in ("scalar", "enum", "pointer"):
             size = int(info.get("storage_size") or info.get("size") or 1)
@@ -1272,6 +1275,12 @@ class ElfDatabase:
         name_attr = attrs.get("DW_AT_name")
         name = self._text(name_attr.value) if name_attr else ""
         size = int(attrs["DW_AT_byte_size"].value) if "DW_AT_byte_size" in attrs else 0
+        explicit_align = 0
+        if "DW_AT_alignment" in attrs:
+            try:
+                explicit_align = int(attrs["DW_AT_alignment"].value)
+            except (TypeError, ValueError):
+                explicit_align = 0
 
         def referenced():
             return self._parse_type(die.get_DIE_from_attribute("DW_AT_type")) if "DW_AT_type" in attrs else {"kind": "unknown", "name": "<unknown>", "size": 0}
@@ -1349,10 +1358,14 @@ class ElfDatabase:
                     base_offset = 0 if kind == "union" else self._member_offset(
                         child.attributes.get("DW_AT_data_member_location")
                     )
+                    base_stem = re.sub(
+                        r"\W+", "_", str(type_label(base_type) or "base")
+                    ).strip("_") or "base"
                     for base_member in base_type.get("members", ()):
                         inherited = dict(base_member)
                         inherited["offset"] = base_offset + int(base_member.get("offset", 0) or 0)
                         inherited["inherited"] = True
+                        inherited["base_name"] = base_stem
                         base_members.append(inherited)
                     continue
                 if child.tag != "DW_TAG_member" or "DW_AT_type" not in child.attributes:
@@ -1374,12 +1387,38 @@ class ElfDatabase:
                     "offset": offset,
                     "type": field_type,
                 })
+            promoted_members = []
+            for member in direct_members:
+                member_type = member.get("type")
+                if (member.get("name") == "<anonymous>"
+                        and isinstance(member_type, dict)
+                        and member_type.get("kind") in ("struct", "union")
+                        and member_type.get("members")):
+                    for anonymous_child in member_type.get("members", ()):
+                        promoted = dict(anonymous_child)
+                        promoted["offset"] = int(member.get("offset", 0) or 0) + int(
+                            anonymous_child.get("offset", 0) or 0
+                        )
+                        promoted["promoted_anonymous"] = True
+                        promoted_members.append(promoted)
+                else:
+                    promoted_members.append(member)
+            direct_members = promoted_members
             seen_names = {m["name"] for m in direct_members if m["name"] != "<anonymous>"}
             members = list(direct_members)
             for inherited in base_members:
-                if inherited["name"] in seen_names:
-                    continue
-                seen_names.add(inherited["name"])
+                inherited_name = inherited["name"]
+                if inherited_name in seen_names:
+                    base_stem = re.sub(r"\W+", "_", str(inherited.get("base_name") or "base")).strip("_") or "base"
+                    candidate = f"{base_stem}__{inherited_name}"
+                    suffix = 2
+                    while candidate in seen_names:
+                        candidate = f"{base_stem}__{inherited_name}_{suffix}"
+                        suffix += 1
+                    inherited = dict(inherited)
+                    inherited["name"] = candidate
+                    inherited_name = candidate
+                seen_names.add(inherited_name)
                 members.append(inherited)
             parsed = {"kind": kind, "name": name or f"<anonymous {kind}>", "size": size, "members": members}
             if not template_params and base_template_params:
@@ -1753,6 +1792,8 @@ class ElfDatabase:
             parsed = referenced()
         else:
             parsed = {"kind": "unknown", "name": name or die.tag.replace("DW_TAG_", ""), "size": size}
+        if explicit_align > 0:
+            parsed["align"] = explicit_align
         if parsed is not info: info.clear(); info.update(parsed)
         return info
 
@@ -2362,7 +2403,15 @@ class ElfDatabase:
         self.line_entries = sorted(line_map.values(), key=lambda item: item[0])
         self.path, self.symbols, self.types = os.path.abspath(path), symbols, types
         self.allocated_ranges = sorted(allocated_ranges)
-        self.readable_ranges = list(self.allocated_ranges)
+        merged_readable = []
+        for range_start, range_end in self.allocated_ranges:
+            if merged_readable and range_start <= merged_readable[-1][1]:
+                merged_readable[-1] = (
+                    merged_readable[-1][0], max(merged_readable[-1][1], range_end)
+                )
+            else:
+                merged_readable.append((range_start, range_end))
+        self.readable_ranges = merged_readable
         self.rtti_types = rtti_types
         self.writable_ranges = sorted(writable_ranges)
 
@@ -2433,6 +2482,7 @@ class ProjectConfig:
         self.jlink_device = "Cortex-M0+" 
         self.jlink_connect_device = "Cortex-M0+"
         self.adapter_speed_khz = 0
+        self.reset_after_flash = True
         self.openocd_host = "127.0.0.1"
         self.tcl_port = 6666
         self.show_log_window = False  

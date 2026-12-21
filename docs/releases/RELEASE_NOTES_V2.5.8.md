@@ -4,6 +4,7 @@ V2.5.8 增强 C++ 对象调试能力，支持继承成员、位域、`std::array
 
 ## 主要更新
 
+- **J-Link 读取优化与烧录复位选项**：原生 J-Link 合并相邻段、跨段合并窗口 128 B、单块 1024 B 并缓存读取计划（实测 16 路分散变量 1 kHz 目标由约 143 Hz 升至约 496 Hz）；登录页新增“烧录后复位并运行 MCU”复选框（默认勾选，`reset_after_flash=1`），取消后 J-Link/OpenOCD 烧录校验完成不复位目标；C++ 支持 `DW_AT_alignment`、匿名 struct/union 成员提升和多继承同名成员区分；AI 接口新增 `/elf/lookup` 函数/行号/诊断查询。
 - **5 Hz 表刷新与烧录后恢复修复**：变量表固定约 5 Hz 刷新（0.2 s 对齐调度），波形仍使用独立高速档位；修复烧录或重新提取 ELF 后变量停留在“读取中...”以及内联滑条消失的问题（重建树前释放旧滑条控件、清理上下文并恢复滑条）。
 - **ELF 符号表提取回退**：变量列表改为以符号表为权威来源（STT_OBJECT + 本地可写 STT_NOTYPE 数据符号），DWARF 仅用于补类型；支持编译器改名后的 static/static volatile 变量（`name.4`、`_ZL...`）、DWARF 位置缺失时按地址/名称匹配、无 DWARF 时按符号大小推断基础类型，解决 `static volatile` 时有时无/漏提取。
 - **C++ / STL 类型解析增强**：支持 C++ `class`、基类继承成员、引用类型、位域、`std::array`（按 `T[N]` 下标展开）、`std::tuple/pair/optional/variant` 以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`、`unique_ptr/shared_ptr/weak_ptr` 的 DWARF 布局识别；位域按位宽/位偏移解码显示（只读）。

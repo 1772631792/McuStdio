@@ -210,6 +210,14 @@ class LoginConfigDialog(QDialog):
         )
         form.addRow("适配器速度", self.adapter_speed_combo)
 
+        self.reset_after_flash_checkbox = QCheckBox("烧录后复位并运行 MCU")
+        self.reset_after_flash_checkbox.setChecked(True)
+        self.reset_after_flash_checkbox.setToolTip(
+            "默认勾选：烧录并校验完成后复位目标运行新固件。\n"
+            "取消勾选：烧录校验完成后不复位/运行，目标保持原状态，便于手动检查或另行复位。"
+        )
+        form.addRow("烧录完成动作", self.reset_after_flash_checkbox)
+
         self.log_checkbox = QCheckBox("在独立窗口显示 OpenOCD 日志")
         self.lbl_openocd_reset_hint = QLabel("连接或重连 OpenOCD 可能复位 MCU")
         self.lbl_openocd_reset_hint.setObjectName("fieldHint")
@@ -719,6 +727,9 @@ class LoginConfigDialog(QDialog):
         saved_targ = self.db.get_config("last_target_cfg")
         if saved_targ: self._set_combo_config_value(self.target_combo, saved_targ)
         self.log_checkbox.setChecked(self.db.get_config("show_openocd_log", "0") == "1")
+        self.reset_after_flash_checkbox.setChecked(
+            self.db.get_config("reset_after_flash", "1") != "0"
+        )
         self.ai_bridge_checkbox.setChecked(self.db.get_config("ai_bridge_enabled", "0") == "1")
         try:
             saved_speed = int(str(self.db.get_config("adapter_speed_khz", "0") or "0").strip() or "0")
@@ -757,6 +768,7 @@ class LoginConfigDialog(QDialog):
         self.config.backend_mode = "JLINK" if self.driver_mode_combo.currentIndex() == 0 else "OPENOCD"
         self.config.theme_mode = "LIGHT" if self.theme_combo.currentIndex() == 1 else "DARK"
         self.config.adapter_speed_khz = self._selected_adapter_speed()
+        self.config.reset_after_flash = bool(self.reset_after_flash_checkbox.isChecked())
 
         if not os.path.isfile(self.config.elf_path):
             QMessageBox.warning(self, "配置无效", f"找不到 ELF / AXF 文件：\n{self.config.elf_path or '(未设置)'}")
@@ -795,6 +807,9 @@ class LoginConfigDialog(QDialog):
         self.db.save_config("backend_mode", self.config.backend_mode)
         self.db.save_config("theme_mode", self.config.theme_mode)
         self.db.save_config("adapter_speed_khz", str(self.config.adapter_speed_khz))
+        self.db.save_config(
+            "reset_after_flash", "1" if self.config.reset_after_flash else "0"
+        )
         self.db.save_config(
             "ai_bridge_enabled", "1" if self.ai_bridge_checkbox.isChecked() else "0"
         )

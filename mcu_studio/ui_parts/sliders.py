@@ -196,12 +196,16 @@ class InlineVariableSlider(QWidget):
         self.slider.actionTriggered.connect(self._slider_action_triggered)
         self.slider.sliderPressed.connect(self._slider_pressed)
         self.slider.sliderReleased.connect(self._slider_released)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.slider.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_menu)
-        self.slider.customContextMenuRequested.connect(
-            lambda pos: self._show_menu(self.slider.mapTo(self, pos))
-        )
+        for menu_widget in (
+            self, self.slider, self.minus_button, self.plus_button,
+            self.value_label,
+        ):
+            menu_widget.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu
+            )
+            menu_widget.customContextMenuRequested.connect(
+                lambda pos, widget=menu_widget: self._show_variable_menu(widget, pos)
+            )
         self.main.variable_write_result.connect(self._write_result)
         self._sync_controls()
 
@@ -367,6 +371,17 @@ class InlineVariableSlider(QWidget):
             "min": self.minimum, "max": self.maximum, "step": self.step,
             "live_write": self.live_write, "auto_range": self.auto_range,
         }
+
+    def _show_variable_menu(self, widget, pos):
+        global_pos = widget.mapToGlobal(pos)
+        handler = getattr(self.main, "show_inline_slider_context_menu", None)
+        if handler is not None:
+            try:
+                if handler(self, global_pos):
+                    return
+            except Exception:  # noqa: BLE001 - fall back to compact menu
+                pass
+        self._show_menu(self.mapFromGlobal(global_pos))
 
     def _show_menu(self, pos):
         menu = RoundedMenu(self)

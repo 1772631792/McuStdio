@@ -37,6 +37,7 @@ from ..sliders import (
     automatic_slider_profile,
     variable_write_available,
 )
+from ...runtime_objects import DYNAMIC_KINDS
 
 
 class _WindowVariablesMixin:
@@ -70,10 +71,34 @@ class _WindowVariablesMixin:
         if not tree: return
         item = tree.itemAt(pos)
         if not item: return
-            
+        self._show_context_menu_for_item(
+            tree, item, tree.viewport().mapToGlobal(pos)
+        )
+
+    def show_inline_slider_context_menu(self, widget, global_pos):
+        """Forward slider/control-row right-clicks to the owning variable item."""
+        for key, slider_widget in self.inline_slider_widgets.items():
+            if slider_widget is not widget:
+                continue
+            context = self.inline_slider_contexts.get(key)
+            if context is not None and context[1] is not None:
+                self._show_context_menu_for_item(
+                    context[0], context[1], global_pos
+                )
+                return True
+        return False
+
+    def _show_context_menu_for_item(self, tree, item, global_pos):
+        if item.data(0, self.SLIDER_CONTROL_ROLE):
+            for key, context in self.inline_slider_contexts.items():
+                if context[2] is item:
+                    tree, item = context[0], context[1]
+                    break
+            else:
+                return
         path = item.data(0, Qt.ItemDataRole.UserRole)
         if not path: path = item.text(0)
-        
+
         menu = RoundedMenu(self)
         menu.setStyleSheet(self.popup_menu_style)
         is_container = "{结构体/数组}" in item.text(2)
@@ -122,6 +147,7 @@ class _WindowVariablesMixin:
         export_action = None
         slider_action = None
         slider_restore_action = None
+        slider_auto_action = None
         pointer_action = None
         container_action = None
         runtime_action = None
@@ -172,6 +198,7 @@ class _WindowVariablesMixin:
             slider_action = menu.addAction("设置滑条参数…" if inline_slider else "打开滑动调节")
             slider_action.setEnabled(self.variable_write_spec(path, for_slider=True) is not None)
             if has_inline_slider:
+                slider_auto_action = menu.addAction("按当前值自动计算滑条范围")
                 slider_restore_action = menu.addAction("恢复普通数值显示")
             export_action = menu.addAction("导出该变量 CSV…")
             export_action.setEnabled(path in self.ch_paths)
@@ -190,7 +217,7 @@ class _WindowVariablesMixin:
             )
         history_action = menu.addAction("清空历史采样数据…")
         m_del = menu.addAction("删除整组变量及其子成员")
-        act = menu.exec(tree.viewport().mapToGlobal(pos))
+        act = menu.exec(global_pos)
 
         if act in style_actions:
             style_actions[act]()
@@ -219,6 +246,16 @@ class _WindowVariablesMixin:
                 self.configure_inline_slider(tree, item, inline_slider)
             else:
                 self.enable_inline_slider(tree, item, path)
+        elif slider_auto_action is not None and act == slider_auto_action:
+            if inline_slider is not None:
+                current = self.latest_values.get(path, inline_slider.value)
+                minimum, maximum, step = automatic_slider_profile(
+                    current, inline_slider.spec.get("info"), inline_slider.spec["type"]
+                )
+                inline_slider.apply_state({
+                    "min": minimum, "max": maximum, "step": step,
+                    "live_write": inline_slider.live_write, "auto_range": True,
+                })
         elif slider_restore_action is not None and act == slider_restore_action:
             self.disable_inline_slider(tree, item, path)
 

@@ -582,7 +582,9 @@ class ElfFlashWorker(QThread):
                     script_path = script.name
                     # Reset commands are permitted only because this worker is
                     # created by an explicitly confirmed Flash button action.
-                    script.write("r\n")
+                    # Before programming only halt when the user disabled the
+                    # post-flash reset; do not issue an extra reset in that case.
+                    script.write("r\n" if self.reset_after_flash else "h\n")
                     script.write(f'loadfile "{self.elf_path}"\n')
                     if self.reset_after_flash:
                         # J-Link Commander 'r' resets and halts; 'g' resumes.

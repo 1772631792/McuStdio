@@ -3039,7 +3039,16 @@ class _WindowPlotMixin:
                             False,
                         )
                     )
+            channel_menu.addSeparator()
+            clear_from_channel_menu = channel_menu.addAction(
+                f"清空 CH{plot_idx + 1} 全部变量"
+            )
+            clear_from_channel_menu.setEnabled(bool(self.plot_active_paths[plot_idx]))
+        if not scalar_items:
+            clear_from_channel_menu = None
 
+        clear_plot_action = menu.addAction(f"清空 CH{plot_idx + 1} 全部变量")
+        clear_plot_action.setEnabled(bool(self.plot_active_paths[plot_idx]))
         menu.addSeparator()
         visible_menu = menu.addMenu("本图显示通道")
         for path in list(self.plot_active_paths[plot_idx]):
@@ -3166,6 +3175,10 @@ class _WindowPlotMixin:
             return
         if chosen == undo_action:
             self.undo_plot_view(plot_idx)
+        elif chosen == clear_plot_action or (
+            clear_from_channel_menu is not None and chosen == clear_from_channel_menu
+        ):
+            self.clear_plot_channel_variables(plot_idx)
         elif chosen == time_action:
             self.set_plot_mode(plot_idx, "time")
         elif chosen == fft_action:
@@ -3199,6 +3212,24 @@ class _WindowPlotMixin:
             self.export_variable_csv()
         elif chosen == clear_history_action:
             self.clear_saved_history(background=True)
+
+    def clear_plot_channel_variables(self, plot_idx):
+        """Remove every variable bound to one waveform channel in one action."""
+        plot_idx = int(plot_idx)
+        paths = list(self.plot_active_paths[plot_idx])
+        if not paths:
+            return False
+        self.plot_active_paths[plot_idx] = []
+        for path in paths:
+            if not any(path in active for active in self.plot_active_paths):
+                self._remove_sampled_path(path)
+        self.clear_measurements()
+        self.refresh_ui_channel_bar()
+        self.schedule_workspace_save()
+        self.restart_sampling_thread()
+        if hasattr(self, "lbl_status_text"):
+            self.lbl_status_text.setText(f"已清空 CH{plot_idx + 1} 全部变量")
+        return True
 
     def set_plot_channel_visible(self, path, plot_idx, visible):
         active_paths = self.plot_active_paths[plot_idx]

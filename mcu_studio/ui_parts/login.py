@@ -14,7 +14,6 @@ from .common import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QTimer,
     QVBoxLayout,
     QWidget,
@@ -85,8 +84,19 @@ class LoginConfigDialog(QDialog):
             if screen is None:
                 return
             avail = screen.availableGeometry()
-            width = min(980, max(820, int(avail.width() * 0.50)))
-            height = min(860, max(620, int(avail.height() * 0.78)))
+            self.ensurePolished()
+            hint = self.sizeHint()
+            minimum = self.minimumSizeHint()
+            width = min(1000, max(900, max(hint.width(), minimum.width())))
+            height = max(hint.height(), minimum.height(), 640)
+            if avail.height() > 0:
+                # Keep whole content visible without adding a scrollbar; only
+                # clamp to the screen when the user's desktop is very short.
+                usable_height = max(560, avail.height() - 24)
+                if height > usable_height:
+                    height = usable_height
+            if avail.width() > 0:
+                width = min(width, max(760, avail.width() - 24))
             width = min(width, max(640, avail.width() - 24))
             height = min(height, max(520, avail.height() - 24))
             self.resize(width, height)
@@ -102,27 +112,12 @@ class LoginConfigDialog(QDialog):
 
     def init_ui(self):
         layout = QVBoxLayout()
-        layout.setContentsMargins(20, 18, 20, 20)
-        layout.setSpacing(10)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-            "QScrollArea > QWidget > QWidget { background: transparent; }"
-        )
-        form_host = QWidget()
-        form_host.setObjectName("loginFormHost")
-        form_host.setStyleSheet("QWidget#loginFormHost { background: transparent; }")
-        host_layout = QVBoxLayout(form_host)
-        host_layout.setContentsMargins(4, 0, 8, 4)
-        host_layout.setSpacing(0)
+        layout.setContentsMargins(20, 12, 20, 14)
+        layout.setSpacing(7)
 
         form = QFormLayout()
         form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(11)
+        form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
@@ -274,15 +269,11 @@ class LoginConfigDialog(QDialog):
             "默认勾选：烧录并校验完成后复位目标运行新固件。\n"
             "取消勾选：烧录校验完成后不复位/运行，目标保持原状态，便于手动检查或另行复位。"
         )
-        self.lbl_flash_reset_hint = QLabel("取消勾选时，烧录并校验完成后不复位目标")
-        self.lbl_flash_reset_hint.setObjectName("fieldHint")
-        self.lbl_flash_reset_hint.setWordWrap(True)
         flash_field = QWidget()
         flash_layout = QVBoxLayout(flash_field)
         flash_layout.setContentsMargins(0, 0, 0, 0)
-        flash_layout.setSpacing(3)
+        flash_layout.setSpacing(2)
         flash_layout.addWidget(self.reset_after_flash_checkbox)
-        flash_layout.addWidget(self.lbl_flash_reset_hint)
         form.addRow("烧录完成动作", flash_field)
 
         ai_section = QLabel("AI 接入")
@@ -311,10 +302,7 @@ class LoginConfigDialog(QDialog):
         ai_field.setLayout(ai_row)
         form.addRow("AI 接口", ai_field)
 
-        host_layout.addLayout(form)
-        host_layout.addStretch(1)
-        scroll.setWidget(form_host)
-        layout.addWidget(scroll, 1)
+        layout.addLayout(form)
         status_panel = QFrame()
         status_panel.setObjectName("statusPanel")
         status_layout = QHBoxLayout(status_panel)

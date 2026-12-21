@@ -1743,6 +1743,34 @@ class ElfDatabase:
             return parse_parts(text, 1, True)[0]
         return parse_parts(text, 0, False)[0]
 
+    @staticmethod
+    def _decode_local_static_name(symbol_name):
+        match = re.match(r"^_ZL(\d+)(.*)$", str(symbol_name or ""))
+        if not match:
+            return ""
+        length = int(match.group(1))
+        body = match.group(2)
+        return body[:length] if len(body) >= length else ""
+
+    @staticmethod
+    def _inferred_symbol_type(size):
+        size = int(size or 0)
+        if size in (1, 2, 4, 8):
+            return {
+                "kind": "scalar", "name": f"uint{size * 8}_t",
+                "size": size, "encoding": 7,
+            }
+        if size > 0:
+            return {
+                "kind": "array", "name": f"uint8_t[{size}]",
+                "size": size, "count": size,
+                "element": {
+                    "kind": "scalar", "name": "uint8_t",
+                    "size": 1, "encoding": 7,
+                },
+            }
+        return None
+
     def _refresh_type_labels(self, info, seen=None):
         if not isinstance(info, dict):
             return
@@ -1786,6 +1814,7 @@ class ElfDatabase:
     def load(self, path):
         if ELFFile is None: raise RuntimeError(f"缺少 pyelftools：{ELFTOOLS_IMPORT_ERROR}\n请执行 pip install pyelftools")
         symbols, types = {}, {}
+        symbol_entries = []
         rtti_types = {}
         rtti_wanted = {}
         with open(path, "rb") as stream:
@@ -1810,15 +1839,43 @@ class ElfDatabase:
                 if section.header.sh_type not in ("SHT_SYMTAB", "SHT_DYNSYM"): continue
                 for symbol in section.iter_symbols():
                     entry = symbol.entry
-                    if (entry["st_info"]["type"] == "STT_OBJECT" and symbol.name and
-                            entry["st_shndx"] != "SHN_UNDEF" and address_is_allocated(entry["st_value"])):
-                        symbols.setdefault(symbol.name, int(entry["st_value"]))
-                        if symbol.name.startswith("_ZTI") and len(symbol.name) > 4:
-                            decoded = self._decode_rtti_name(symbol.name[4:])
-                            if decoded:
-                                rtti_wanted.setdefault(decoded.rsplit("::", 1)[-1], []).append(
-                                    int(entry["st_value"])
-                                )
+                    symbol_name = symbol.name or ""
+                    st_type = entry["st_info"]["type"]
+                    st_bind = entry["st_info"]["bind"]
+                    shndx = entry["st_shndx"]
+                    if not symbol_name or shndx in ("SHN_UNDEF", "SHN_ABS"):
+                        continue
+                    value = int(entry["st_value"])
+                    if not address_is_allocated(value):
+                        continue
+                    size = int(entry.get("st_size", 0) or 0)
+                    section_flags = 0
+                    if isinstance(shndx, int):
+                        try:
+                            section_flags = int(elf.get_section(shndx).header.sh_flags)
+                        except Exception:
+                            section_flags = 0
+                    untyped_local_data = (
+                        st_type == "STT_NOTYPE" and st_bind == "STB_LOCAL"
+                        and size > 0 and not symbol_name.startswith("$")
+                        and (section_flags & 0x3) == 0x3
+                    )
+                    if st_type != "STT_OBJECT" and not untyped_local_data:
+                        continue
+                    if symbol_name.startswith("_ZTI") and len(symbol_name) > 4:
+                        decoded = self._decode_rtti_name(symbol_name[4:])
+                        if decoded:
+                            rtti_wanted.setdefault(decoded.rsplit("::", 1)[-1], []).append(value)
+                    if st_type == "STT_OBJECT":
+                        symbols.setdefault(symbol_name, value)
+                    if value and (size > 0 or untyped_local_data):
+                        symbol_entries.append({
+                            "name": symbol_name,
+                            "address": value,
+                            "size": size,
+                            "local": st_bind == "STB_LOCAL",
+                        })
+            pending_types = {}
             if elf.has_dwarf_info():
                 dwarf = elf.get_dwarf_info(); self._expr_parser = DWARFExprParser(dwarf.structs); self._type_cache = {}
 
@@ -1832,6 +1889,25 @@ class ElfDatabase:
                         return int(address_op.args[0]) if address_op and address_op.args else None
                     except Exception:
                         return None
+
+                def resolve_symbol_address(variable_name, is_static):
+                    exact = [entry for entry in symbol_entries
+                             if entry["name"] == variable_name]
+                    if len({entry["address"] for entry in exact}) == 1:
+                        return exact[0]["address"]
+                    candidates = [
+                        entry for entry in symbol_entries
+                        if entry["name"].startswith(variable_name + ".")
+                        or (entry["name"].startswith("_ZL")
+                            and self._decode_local_static_name(entry["name"]) == variable_name)
+                        or entry["name"] == variable_name
+                    ]
+                    if is_static:
+                        local_candidates = [entry for entry in candidates if entry["local"]]
+                        if local_candidates:
+                            candidates = local_candidates
+                    addresses = {entry["address"] for entry in candidates}
+                    return next(iter(addresses)) if len(addresses) == 1 else None
 
                 def unique_storage_alias(variable_name, source_file, address):
                     stem = os.path.splitext(os.path.basename(source_file or "static"))[0]
@@ -1866,11 +1942,28 @@ class ElfDatabase:
                         variable_name = self._text(n.value)
                         type_die = die if "DW_AT_type" in die.attributes else declaration
                         if type_die is None or "DW_AT_type" not in type_die.attributes: continue
-                        address = variable_address(die)
-                        if address is None: address = symbols.get(variable_name)
-                        if address is None or not address_is_allocated(address): continue
                         external = die.attributes.get("DW_AT_external") or (declaration.attributes.get("DW_AT_external") if declaration else None)
                         is_static = not bool(external and external.value)
+                        address = variable_address(die)
+                        if address is None:
+                            address = resolve_symbol_address(variable_name, is_static)
+                        if address is None:
+                            address = symbols.get(variable_name)
+                        parsed_type = self._parse_type(type_die.get_DIE_from_attribute("DW_AT_type"))
+                        self._refresh_type_labels(parsed_type)
+                        if address is None or not address_is_allocated(address):
+                            # Keep the DWARF type so the symbol-table pass below can
+                            # still attach it by name (e.g. static volatile renamed by
+                            # the compiler as name.4 or _ZL...).
+                            if variable_name not in pending_types:
+                                pending_type = dict(parsed_type)
+                                pending_type.update({
+                                    "is_static": is_static,
+                                    "source_file": source_file,
+                                    "original_name": variable_name,
+                                })
+                                pending_types[variable_name] = pending_type
+                            continue
                         storage_name = variable_name
                         if variable_name in types and symbols.get(variable_name) != address:
                             existing_type = types[variable_name]
@@ -1882,12 +1975,58 @@ class ElfDatabase:
                                 types[existing_alias] = types.pop(variable_name)
                             else:
                                 storage_name = unique_storage_alias(variable_name, source_file, address)
-                        parsed_type = self._parse_type(type_die.get_DIE_from_attribute("DW_AT_type"))
-                        self._refresh_type_labels(parsed_type)
                         variable_type = dict(parsed_type)
                         variable_type.update({"is_static": is_static, "source_file": source_file, "original_name": variable_name})
                         symbols[storage_name] = int(address)
                         types[storage_name] = variable_type
+        # Now use the symbol table as the authoritative variable list,
+        # like EmberProbe: attach DWARF types by address first, then by
+        # normalized symbol name, and finally infer from symbol size.
+        used_addresses = {
+            int(symbols[name]) for name in types
+            if name in symbols
+        }
+        for entry in symbol_entries:
+            address_value = int(entry["address"])
+            if address_value in used_addresses:
+                continue
+            symbol_name = entry["name"]
+            if symbol_name in types:
+                used_addresses.add(address_value)
+                continue
+            base_name = symbol_name
+            if entry["local"]:
+                base_name = re.sub(r"\.\d+$", "", symbol_name)
+                decoded = self._decode_local_static_name(symbol_name)
+                if decoded:
+                    base_name = decoded
+            if (not base_name or base_name.startswith("$")
+                    or not re.match(r"^[A-Za-z_]\w*$", base_name)):
+                continue
+            variable_type = pending_types.get(base_name)
+            if variable_type is None:
+                inferred = self._inferred_symbol_type(entry["size"])
+                if inferred is None:
+                    continue
+                variable_type = dict(inferred)
+                variable_type.update({
+                    "is_static": bool(entry["local"]),
+                    "source_file": "",
+                    "original_name": base_name,
+                })
+            else:
+                variable_type = dict(variable_type)
+            storage_name = base_name
+            if storage_name in symbols and symbols[storage_name] != address_value:
+                candidate = f"{base_name}__0x{address_value:x}"
+                suffix = 2
+                while candidate in symbols and symbols[candidate] != address_value:
+                    candidate = f"{base_name}__0x{address_value:x}_{suffix}"
+                    suffix += 1
+                storage_name = candidate
+            symbols[storage_name] = address_value
+            types[storage_name] = variable_type
+            used_addresses.add(address_value)
         if not symbols: raise RuntimeError("ELF 中没有可用的全局数据符号")
         self.path, self.symbols, self.types = os.path.abspath(path), symbols, types
         self.allocated_ranges = sorted(allocated_ranges)

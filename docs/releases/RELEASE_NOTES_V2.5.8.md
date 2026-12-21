@@ -4,6 +4,7 @@ V2.5.8 增强 C++ 对象调试能力，支持继承成员、位域、`std::array
 
 ## 主要更新
 
+- **ELF 符号表提取回退**：变量列表改为以符号表为权威来源（STT_OBJECT + 本地可写 STT_NOTYPE 数据符号），DWARF 仅用于补类型；支持编译器改名后的 static/static volatile 变量（`name.4`、`_ZL...`）、DWARF 位置缺失时按地址/名称匹配、无 DWARF 时按符号大小推断基础类型，解决 `static volatile` 时有时无/漏提取。
 - **C++ / STL 类型解析增强**：支持 C++ `class`、基类继承成员、引用类型、位域、`std::array`（按 `T[N]` 下标展开）、`std::tuple/pair/optional/variant` 以及 `std::string`、`std::vector`（含 `vector<bool>`）、`std::vector/list/map/set/multimap/multiset/unordered_*/deque`、`unique_ptr/shared_ptr/weak_ptr` 的 DWARF 布局识别；位域按位宽/位偏移解码显示（只读）。
 - **多态对象 RTTI 动态类型**：解析 ELF 符号表中的 typeinfo 与 DWARF 类类型，运行期从虚表指针读取 RTTI，将基类指针/智能指针自动解析为实际派生类并显示其字段，识别失败自动回退静态类型；为基础 libc++ `std::vector` 增加 `__begin_/__end_` 布局识别。
 - **运行期容器/对象展开与性能优化**：STL 容器与智能指针右键只读展开，由采样 worker 在后台限时按预算扫描运行期布局（vector/string 描述符、list 链表、map/set 红黑树中序遍历、unordered 哈希链、deque 块、optional/variant 活动值、智能指针目标）；布局结果按描述符签名缓存，未变化时只做头部快速校验、不重复遍历；子成员值继续走现有批量/预算/截止时间读取，并支持容器内嵌套结构体、动态子对象继续展开；带循环引用/越界/行数/超时保护。

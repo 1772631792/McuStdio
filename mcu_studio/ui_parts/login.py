@@ -420,7 +420,8 @@ class LoginConfigDialog(QDialog):
                 if is_jlink else
                 "OpenOCD 默认适配器速度 1 MHz（跟随配置文件）；正常使用无需修改。\n"
             )
-            + "需要更快下载或采样时可选择 1/2/4/8 MHz，速度过高可能导致连接不稳定。"
+            + "需要更快下载或采样时可选择 1/2/4/8 MHz；老款 J-Link 或较长排线建议保持默认 4 MHz，"
+              "8 MHz 可能因 SWD 信号余量不足产生重试，反而变慢或增加采样抖动。"
         )
         self.jlink_dir_edit.setEnabled(is_jlink)
         self.btn_jl_dir.setEnabled(is_jlink)

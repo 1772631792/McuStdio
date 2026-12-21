@@ -56,6 +56,18 @@ class _WindowBackendMixin:
             self.flash_progress.setValue(value)
         self.flash_status_widget.setToolTip(details)
 
+    def _handle_openocd_flash_progress(self, text):
+        parts = str(text or "").split("|", 1)
+        if not parts or not parts[0]:
+            return
+        short = parts[0]
+        detail = parts[1] if len(parts) > 1 else short
+        try:
+            self._set_flash_progress("running", text=short, details=f"OpenOCD 烧录阶段：{detail}")
+            self.lbl_status_text.setText(f"OpenOCD 烧录中：{detail}")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _current_elf_fingerprint(self):
         path = os.path.abspath(self.config.elf_path) if self.config.elf_path else ""
         if not path or not os.path.isfile(path):
@@ -319,6 +331,7 @@ class _WindowBackendMixin:
             self.config, elf_path, self, skip_if_same=skip_if_same
         )
         self.openocd_flash_worker.finished_signal.connect(self.handle_openocd_flash_finished)
+        self.openocd_flash_worker.progress_signal.connect(self._handle_openocd_flash_progress)
         self.openocd_flash_worker.finished.connect(self.openocd_flash_worker.deleteLater)
         self.openocd_flash_worker.start()
 

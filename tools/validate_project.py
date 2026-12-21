@@ -1501,7 +1501,7 @@ def validate_sampling_plan_and_flash_helpers() -> None:
 
         with patch.object(workers, "stop_managed_openocd"), patch.object(
             workers, "launch_openocd"
-        ), patch.object(workers.subprocess, "run", side_effect=fake_openocd_run):
+        ), patch.object(workers.OpenOcdFlashWorker, "_run_openocd_command", lambda self, command, **kw: fake_openocd_run(command, **kw)):
             openocd_worker.run()
         check(
             "program $file preverify verify reset exit" in captured["command"][-1]
@@ -1577,7 +1577,7 @@ def validate_sampling_plan_and_flash_helpers() -> None:
 
         with patch.object(workers, "stop_managed_openocd"), patch.object(
             workers, "launch_openocd"
-        ), patch.object(workers.subprocess, "run", side_effect=fake_fallback_run):
+        ), patch.object(workers.OpenOcdFlashWorker, "_run_openocd_command", lambda self, command, **kw: fake_fallback_run(command, **kw)):
             fallback_worker.run()
         check(
             fallback_events and fallback_events[0][0]
@@ -1734,7 +1734,7 @@ def validate_openocd_flash_worker() -> None:
 
         with patch.object(workers, "stop_managed_openocd") as stop, patch.object(
             workers, "launch_openocd"
-        ) as launch, patch.object(workers.subprocess, "run", side_effect=fake_run):
+        ) as launch, patch.object(workers.OpenOcdFlashWorker, "_run_openocd_command", lambda self, command, **kw: fake_run(command, **kw)):
             worker.run()
 
     flash_command = captured["command"][-1]

@@ -685,12 +685,83 @@ class OpenOcdFlashWorker(QThread):
     """Flash an ELF and restore the managed OpenOCD debug instance."""
 
     finished_signal = pyqtSignal(bool, str, bool)
+    progress_signal = pyqtSignal(str)
 
     def __init__(self, config, elf_path, parent=None, skip_if_same=False):
         super().__init__(parent)
         self.config = config
         self.elf_path = elf_path
         self.skip_if_same = bool(skip_if_same)
+
+    @staticmethod
+    def _flash_stage(line):
+        text = str(line or "")
+        lower = text.lower()
+        marker = re.search(r"MCU_FLASH_STAGE=(\w+)", text)
+        stage = marker.group(1) if marker else None
+        if not stage:
+            if "erasing" in lower:
+                stage = "erase"
+            elif "programming started" in lower:
+                stage = "program"
+            elif "verify started" in lower:
+                stage = "verify"
+            elif "verified ok" in lower:
+                stage = "verified"
+            elif "reduced speed from" in lower:
+                stage = "speed_fallback"
+        if not stage:
+            return None
+        if stage.startswith("reset"):
+            return ("RESET", "复位目标")
+        mapping = {
+            "init": ("INIT", "初始化"),
+            "program": ("PROGRAM", "擦除/编程"),
+            "program_boost": ("BOOST", "高速烧录"),
+            "verify": ("VERIFY", "校验中"),
+            "verify_boost": ("BOOST VERIFY", "高速校验"),
+            "speed_fallback": ("FALLBACK", "提速失败，降速重烧"),
+            "erase": ("ERASE", "擦除中"),
+            "verified": ("VERIFY OK", "校验通过"),
+        }
+        return mapping.get(stage, (stage.upper()[:12], stage))
+
+    def _run_openocd_command(self, command, **kwargs):
+        timeout = float(kwargs.get("timeout", 180) or 180)
+        cwd = kwargs.get("cwd")
+        creationflags = kwargs.get("creationflags", 0)
+        process = subprocess.Popen(
+            command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", creationflags=creationflags,
+        )
+        lines = []
+        last_stage = None
+        started = time.monotonic()
+        try:
+            while True:
+                line = process.stdout.readline() if process.stdout is not None else ""
+                if not line:
+                    if process.poll() is not None:
+                        break
+                    if time.monotonic() - started > timeout:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(0.01)
+                    continue
+                lines.append(line)
+                if len(lines) > 4000:
+                    lines = lines[-3000:]
+                stage = self._flash_stage(line)
+                if stage is not None and stage != last_stage:
+                    last_stage = stage
+                    self.progress_signal.emit(f"{stage[0]}|{stage[1]}")
+                if time.monotonic() - started > timeout:
+                    raise subprocess.TimeoutExpired(command, timeout)
+            returncode = process.wait(timeout=2)
+        finally:
+            if process.poll() is None:
+                try: process.kill()
+                except Exception: pass
+        return subprocess.CompletedProcess(command, returncode, "".join(lines))
 
     def run(self):
         success = False
@@ -719,13 +790,9 @@ class OpenOcdFlashWorker(QThread):
                 )
             )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            result = subprocess.run(
+            result = self._run_openocd_command(
                 command,
                 cwd=os.path.dirname(details["executable"]),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
                 timeout=180,
                 creationflags=creationflags,
             )

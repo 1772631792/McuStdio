@@ -14,6 +14,7 @@ from .common import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QTimer,
     QVBoxLayout,
     QWidget,
@@ -84,8 +85,8 @@ class LoginConfigDialog(QDialog):
             if screen is None:
                 return
             avail = screen.availableGeometry()
-            width = min(900, max(760, int(avail.width() * 0.48)))
-            height = min(680, max(580, int(avail.height() * 0.66)))
+            width = min(980, max(820, int(avail.width() * 0.50)))
+            height = min(860, max(620, int(avail.height() * 0.78)))
             width = min(width, max(640, avail.width() - 24))
             height = min(height, max(520, avail.height() - 24))
             self.resize(width, height)
@@ -101,13 +102,29 @@ class LoginConfigDialog(QDialog):
 
     def init_ui(self):
         layout = QVBoxLayout()
-        layout.setContentsMargins(24, 20, 24, 22)
+        layout.setContentsMargins(20, 18, 20, 20)
         layout.setSpacing(10)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        form_host = QWidget()
+        form_host.setObjectName("loginFormHost")
+        form_host.setStyleSheet("QWidget#loginFormHost { background: transparent; }")
+        host_layout = QVBoxLayout(form_host)
+        host_layout.setContentsMargins(4, 0, 8, 4)
+        host_layout.setSpacing(0)
+
         form = QFormLayout()
-        form.setHorizontalSpacing(18)
-        form.setVerticalSpacing(9)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(11)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.profile_combo = QComboBox()
         self.profile_combo.setToolTip("切换项目配置；主配置固定保留")
@@ -237,14 +254,6 @@ class LoginConfigDialog(QDialog):
         )
         form.addRow("适配器速度", self.adapter_speed_combo)
 
-        self.reset_after_flash_checkbox = QCheckBox("烧录后复位并运行 MCU")
-        self.reset_after_flash_checkbox.setChecked(True)
-        self.reset_after_flash_checkbox.setToolTip(
-            "默认勾选：烧录并校验完成后复位目标运行新固件。\n"
-            "取消勾选：烧录校验完成后不复位/运行，目标保持原状态，便于手动检查或另行复位。"
-        )
-        form.addRow("烧录完成动作", self.reset_after_flash_checkbox)
-
         self.log_checkbox = QCheckBox("在独立窗口显示 OpenOCD 日志")
         self.lbl_openocd_reset_hint = QLabel("连接或重连 OpenOCD 可能复位 MCU")
         self.lbl_openocd_reset_hint.setObjectName("fieldHint")
@@ -255,6 +264,26 @@ class LoginConfigDialog(QDialog):
         log_layout.addWidget(self.log_checkbox)
         log_layout.addWidget(self.lbl_openocd_reset_hint)
         form.addRow("调试日志", log_field)
+
+        flash_section = QLabel("烧录配置")
+        flash_section.setObjectName("sectionTitle")
+        form.addRow(flash_section)
+        self.reset_after_flash_checkbox = QCheckBox("烧录后复位并运行 MCU")
+        self.reset_after_flash_checkbox.setChecked(True)
+        self.reset_after_flash_checkbox.setToolTip(
+            "默认勾选：烧录并校验完成后复位目标运行新固件。\n"
+            "取消勾选：烧录校验完成后不复位/运行，目标保持原状态，便于手动检查或另行复位。"
+        )
+        self.lbl_flash_reset_hint = QLabel("取消勾选时，烧录并校验完成后不复位目标")
+        self.lbl_flash_reset_hint.setObjectName("fieldHint")
+        self.lbl_flash_reset_hint.setWordWrap(True)
+        flash_field = QWidget()
+        flash_layout = QVBoxLayout(flash_field)
+        flash_layout.setContentsMargins(0, 0, 0, 0)
+        flash_layout.setSpacing(3)
+        flash_layout.addWidget(self.reset_after_flash_checkbox)
+        flash_layout.addWidget(self.lbl_flash_reset_hint)
+        form.addRow("烧录完成动作", flash_field)
 
         ai_section = QLabel("AI 接入")
         ai_section.setObjectName("sectionTitle")
@@ -282,7 +311,10 @@ class LoginConfigDialog(QDialog):
         ai_field.setLayout(ai_row)
         form.addRow("AI 接口", ai_field)
 
-        layout.addLayout(form)
+        host_layout.addLayout(form)
+        host_layout.addStretch(1)
+        scroll.setWidget(form_host)
+        layout.addWidget(scroll, 1)
         status_panel = QFrame()
         status_panel.setObjectName("statusPanel")
         status_layout = QHBoxLayout(status_panel)

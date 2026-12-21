@@ -2,7 +2,7 @@
 
 ## [2.6.0] - 2026-12-21
 
-- **修复 Rust 采样低频档频率波动**：Rust 子进程此前调用 `timeBeginPeriod(1)` 后又在等待循环里按 4 ms 分块 `thread::sleep`；低目标（如 30/100/200 Hz）下 1 ms 取整误差多次累积，导致实际周期/上报频率跳动。改为每次按“到采样截止或下一次心跳（20 ms）中较近者”单次休眠，并预留 2 ms 最终自旋；避免分块累计误差。实测 30/100/200 Hz 下 Rust 与 C 上报稳定（30.0/100.0/200.0 无波动）。高目标超过探针吞吐时显示的实际 Hz 波动属硬件读取速率变化，不是定时器误差；本轮未重新打包。
+- **修复 Rust 采样频率跳动（与 C 完全对齐）**：根因是 Rust 子进程额外调用了 `timeBeginPeriod(1)`（C 和 Python 都没有），改变系统/进程计时粒度并叠加分块等待取整误差，导致只有 Rust 路径实际采样频率来回跳。现已移除 `timeBeginPeriod/timeEndPeriod` 与 winmm 依赖，Rust 等待循环逐字对齐 C：`Sleep((DWORD)((remaining-1.5ms)*1000).min(4ms))` 毫秒截断 + 最后 1.5 ms 自旋 + 20 ms 心跳。实物直接对比 C/Rust 在 30/200/500/1000 Hz 上报均严格稳定（30/200/500/1000.0，无波动）。本轮未重新打包。
 - **新增零第三方依赖 Rust 高速采样子进程（默认优先）**：`mcu_studio/native/rust/fast_sampler.rs`（仅 std + Windows/J-Link FFI，预分配缓冲、RAII Drop 管理私有 DLL/临时目录/TCP/timer），C 源码迁至 `mcu_studio/native/c/fast_sampler.c`；默认 Rust→C→Python 回退，`MCU_STUDIO_NATIVE_SAMPLER=0` 强制 Python、`=c` 强制 C；`build.py`/`build_portable.py`/spec 已改为从 `mcu_studio/native` 自动编译并打包两个子进程。本轮不打包。
 - 版本号升为 2.6.0，汇总 2.5.8/2.5.9 及本轮调试性能与稳定性改进。
 - **原生 C 高速采样子进程稳定化**：C 子进程复制私有 `JLink_x64.dll` 副本（隔离多进程 J-Link DLL 全局状态，与 pylink 一致）并在退出时删除；父进程为每个采样子进程建立独立 `TEMP/TMP/TMPDIR` 目录并在结束/强杀后递归清理；默认启用原生 C 路径，`MCU_STUDIO_NATIVE_SAMPLER=0` 可回退 Python；冻结版 Python 回退命令修复为 `--fast-sampler`。

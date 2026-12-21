@@ -25,8 +25,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHANNELS: usize = 64;
 const MAX_BLOCKS: usize = 128;
@@ -63,12 +62,7 @@ unsafe extern "system" {
     fn QueryPerformanceFrequency(out: *mut LargeInteger) -> i32;
     fn QueryPerformanceCounter(out: *mut LargeInteger) -> i32;
     fn GetSystemTimePreciseAsFileTime(out: *mut FileTime);
-}
-
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeBeginPeriod(period: u32) -> u32;
-    fn timeEndPeriod(period: u32) -> u32;
+    fn Sleep(milliseconds: u32);
 }
 
 type LogCallback = extern "system" fn(*const i8);
@@ -253,25 +247,6 @@ impl Drop for JLink {
             }
         }
         let _ = fs::remove_file(&self.temp_path);
-    }
-}
-
-struct HighResTimer;
-
-impl HighResTimer {
-    fn new() -> Self {
-        unsafe {
-            timeBeginPeriod(1);
-        }
-        Self
-    }
-}
-
-impl Drop for HighResTimer {
-    fn drop(&mut self) {
-        unsafe {
-            timeEndPeriod(1);
-        }
     }
 }
 
@@ -684,7 +659,6 @@ fn run() -> Result<(), String> {
         .set_nodelay(true)
         .map_err(|e| format!("cannot set TCP_NODELAY: {e}"))?;
 
-    let _timer = HighResTimer::new();
     let qpc = Qpc::new()?;
     let mut jlink = JLink::load(&config.dll)?;
     jlink.connect_target(&config.device, config.speed_khz)?;
@@ -915,34 +889,27 @@ fn run() -> Result<(), String> {
         }
 
         if target_interval > 0.0 {
-            // Sleep once per wait (bounded by the next heartbeat), leaving a
-            // 2 ms final spin window.  Chaining short sleeps while
-            // timeBeginPeriod(1) is active accumulates 1 ms rounding errors at
-            // low target rates and makes the effective rate fluctuate.
-            const SPIN_RESERVE_S: f64 = 0.002;
-            const HEARTBEAT_INTERVAL_S: f64 = 0.02;
+            // Match the C child pacing exactly: no timeBeginPeriod, plain
+            // millisecond Sleep truncated like (DWORD)(ms), 1.5 ms final spin
+            // and a 20 ms heartbeat.  This keeps Rust/C rates identical.
             loop {
                 let now = qpc.now();
                 if now >= next_deadline {
                     break;
                 }
-                if now - last_send >= HEARTBEAT_INTERVAL_S {
+                if now - last_send >= 0.02 {
                     writer
                         .send(0.0, 0, channel_count, &timestamps, &values, &table_results, 0)
                         .map_err(|e| format!("heartbeat send failed: {e}"))?;
                     last_send = now;
                 }
                 let remaining = next_deadline - now;
-                if remaining > SPIN_RESERVE_S {
-                    let until_heartbeat =
-                        (last_send + HEARTBEAT_INTERVAL_S - now).max(0.0005);
-                    let sleep_s = (remaining - SPIN_RESERVE_S)
-                        .min(until_heartbeat)
-                        .min(0.015);
-                    if sleep_s > 0.0002 {
-                        thread::sleep(Duration::from_secs_f64(sleep_s));
-                    } else {
-                        std::hint::spin_loop();
+                if remaining > 0.0015 {
+                    let sleep_ms = ((remaining - 0.0015) * 1000.0).min(4.0);
+                    if sleep_ms > 0.0 {
+                        unsafe {
+                            Sleep(sleep_ms as u32);
+                        }
                     }
                 } else {
                     std::hint::spin_loop();

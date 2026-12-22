@@ -81,7 +81,13 @@ class JLinkSession:
         self.window = window
         self.config = config
         self.lock = _SessionLock(self)
+        self.parent_burst_grace_s = 0.30
         self._gate = threading.RLock()
+        self._grace_timer = None
+        self._grace_token = 0
+        self._parent_burst_active = False
+        self._grace_worker = None
+        self._grace_generation = -1
         self._worker = None
         self.generation = 0
         self._parent_depth = 0
@@ -163,18 +169,55 @@ class JLinkSession:
             return None
 
     # ---- parent operation scopes --------------------------------------------
+    def _cancel_grace_locked(self):
+        timer = self._grace_timer
+        self._grace_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        self._grace_token += 1
+
+    def _finish_parent_burst(self, token):
+        with self._gate:
+            if token != self._grace_token:
+                return
+            if (self._parent_depth > 0 or not self._parent_burst_active):
+                return
+            worker = self._worker
+            if (worker is None or not worker.isRunning()
+                    or worker is not self._grace_worker
+                    or self.generation != self._grace_generation):
+                return
+            self._grace_timer = None
+            self._parent_burst_active = False
+            self._close_parent_link()
+            self._pause_requested = False
+            self.resume_event.set()
+
     def _enter_parent_scope(self):
         if getattr(self._bypass, "active", False):
             self._parent_depth += 1
             return
         deadline = time.monotonic() + 3.5
         with self._gate:
+            self._cancel_grace_locked()
             worker = self._worker
+            # Continuous slider writes / repeated reads stay within one
+            # parent burst: the child is already paused, no reconnect needed.
+            if (worker is not None and worker.isRunning()
+                    and self._parent_burst_active
+                    and not self._child_running):
+                self._parent_depth += 1
+                return
+            self._parent_burst_active = False
             if worker is not None and worker.isRunning():
                 self.child_paused.clear()
                 self.resume_event.clear()
                 self._pause_requested = True
-            self.resume_event.clear()
+            else:
+                self.resume_event.clear()
         if worker is not None and worker.isRunning():
             while not self.child_paused.wait(0.05):
                 if time.monotonic() >= deadline:
@@ -202,14 +245,25 @@ class JLinkSession:
             if self._parent_depth > 0:
                 return
             worker = self._worker
-            if worker is not None and worker.isRunning():
+            if worker is not None and worker.isRunning() and self._pause_requested:
+                grace = max(0.0, float(getattr(self, "parent_burst_grace_s", 0.0) or 0.0))
+                if grace > 0.0:
+                    self._parent_burst_active = True
+                    self._grace_worker = worker
+                    self._grace_generation = self.generation
+                    self._grace_token += 1
+                    token = self._grace_token
+                    timer = threading.Timer(grace, self._finish_parent_burst, args=(token,))
+                    timer.daemon = True
+                    self._grace_timer = timer
+                    timer.start()
+                    return
+                self._parent_burst_active = False
                 self._close_parent_link()
                 self._pause_requested = False
                 self.resume_event.set()
             else:
-                # No sampling owner: leave a lazily reopened parent link open
-                # only if the window is still connected.
-                pass
+                self._parent_burst_active = False
 
     # ---- sampling worker lifecycle ------------------------------------------
     def register_sampling_worker(self, worker):
@@ -225,9 +279,13 @@ class JLinkSession:
     def unregister_sampling_worker(self, worker):
         with self._gate:
             if self._worker is worker:
+                self._cancel_grace_locked()
                 self._worker = None
                 self._pause_requested = False
                 self._child_running = False
+                if self._parent_burst_active and self._parent_depth == 0:
+                    self._close_parent_link()
+                self._parent_burst_active = False
                 self.resume_event.set()
                 self.child_paused.set()
 
@@ -244,6 +302,8 @@ class JLinkSession:
         with self._gate:
             if self._worker is not worker or self.generation != generation:
                 return False
+            self._cancel_grace_locked()
+            self._parent_burst_active = False
             self._close_parent_link()
             self._child_running = True
             self._pause_requested = False

@@ -44,6 +44,7 @@ from ..theme import (
     DARK_POPUP_MENU_STYLE,
     POPUP_MENU_STYLE,
 )
+from ...jlink_session import JLinkSession
 from ..titlebar import set_titlebar_dark_mode
 from ..widgets import (
     DebugVariableTree,
@@ -123,7 +124,8 @@ class _WindowLifecycleMixin:
         self.elf_reload_in_progress = False
         self.elf_update_pending = False
         self.jlink_native_instance = None 
-        self.jlink_lock = threading.RLock()
+        self.jlink_session = JLinkSession(self, self.config)
+        self.jlink_lock = self.jlink_session.lock
         self.openocd_arbiter = FifoLock()
         self.low_speed_socket_cache = {"socket": None}
         self.openocd_link_alive = False  

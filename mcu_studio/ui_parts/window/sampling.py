@@ -117,6 +117,7 @@ class _WindowSamplingMixin:
                 self.elf_db,
                 self.jlink_lock,
                 getattr(self, "openocd_arbiter", None),
+                jlink_session=getattr(self, "jlink_session", None),
             )
             self.worker = worker
             self._sampling_rate_hz = None

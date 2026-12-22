@@ -1856,7 +1856,7 @@ class HighSpeedSamplingWorker(QThread):
     pacing_signal = pyqtSignal(float, float)
 
     def __init__(self, config, active_channels, sample_delay, jlink_instance=None, elf_db=None,
-                 jlink_lock=None, openocd_arbiter=None):
+                 jlink_lock=None, openocd_arbiter=None, jlink_session=None):
         super().__init__()
         self.config = config
         self.channels = active_channels
@@ -1865,6 +1865,7 @@ class HighSpeedSamplingWorker(QThread):
         self.jlink_lock = jlink_lock or threading.RLock()
         self.elf_db = elf_db
         self.openocd_arbiter = openocd_arbiter
+        self.jlink_session = jlink_session
         self.running = True
         self.is_link_alive = False
         self.active_socket = None
@@ -2578,7 +2579,7 @@ class HighSpeedSamplingWorker(QThread):
         reader = HighSpeedSamplingWorker._jlink_direct_readmem(link)
         return reader is not None and type(reader).__name__ in ("_FuncPtr", "_CFuncPtr")
 
-    def _service_jlink_auxiliary(self, link, wave_items, aux, enable_table=True):
+    def _service_jlink_auxiliary(self, link, wave_items, aux, enable_table=True, enable_layout=True):
         cycle_start = time.perf_counter()
         now_mono = time.monotonic()
         if cycle_start >= aux["next_table_check"]:
@@ -2605,16 +2606,26 @@ class HighSpeedSamplingWorker(QThread):
                     )
                 except Exception as exc:  # noqa: BLE001
                     self._report_warning(f"采样表格读取失败，正在重试：{exc}")
+        if not enable_layout:
+            return
+        if self._jlink_aux_layout_due(aux, now_mono):
+            try:
+                self._process_layout_requests(jlink_link=link)
+            except Exception:
+                pass
+
+    def _jlink_aux_layout_due(self, aux, now_mono=None):
+        cycle_start = time.perf_counter()
+        if now_mono is None:
+            now_mono = time.monotonic()
         if cycle_start >= aux["next_layout_check"]:
             aux["next_layout_check"] = cycle_start + 0.2
             if self._peek_layout_requests():
                 aux["next_layout_due"] = cycle_start
         if now_mono >= aux["next_layout_due"]:
             aux["next_layout_due"] = now_mono + max(0.1, float(self._layout_interval))
-            try:
-                self._process_layout_requests(jlink_link=link)
-            except Exception:
-                pass
+            return bool(self._peek_layout_requests())
+        return False
 
     @staticmethod
     def _native_fast_sampler_path():
@@ -2645,9 +2656,82 @@ class HighSpeedSamplingWorker(QThread):
         return None
 
     def _run_jlink_subprocess_loop(self, link, parsed_channels):
-        """Run fast polling in a separate OS process (native C helper if present)."""
+        """Run native fast sampling owning the only J-Link session."""
         if not self._jlink_can_spawn_sampler(link):
             return False
+        session = self.jlink_session
+        if session is None:
+            started_any = False
+            while self.running:
+                status = self._run_jlink_sampler_child(link, parsed_channels, None, None)
+                if getattr(self, "_last_child_started", False):
+                    started_any = True
+                if status == "layout":
+                    if self.running:
+                        try:
+                            self._process_layout_requests(jlink_link=link)
+                        except Exception:
+                            pass
+                    continue
+                if status == "failed":
+                    return False
+                if status == "lost":
+                    return True
+                if status == "stopped":
+                    return started_any
+            return started_any
+        generation = session.register_sampling_worker(self)
+        started_any = False
+        try:
+            while self.running:
+                if session.pause_requested(self, generation):
+                    session.notify_child_paused(self, generation)
+                    if not session.wait_resume(
+                        self, generation, lambda: self.running
+                    ):
+                        break
+                    continue
+                if not session.acquire_child_session(self, generation):
+                    break
+                status = self._run_jlink_sampler_child(
+                    link, parsed_channels, session, generation
+                )
+                session.child_ended(self, generation)
+                if getattr(self, "_last_child_started", False):
+                    started_any = True
+                if status == "paused":
+                    session.notify_child_paused(self, generation)
+                    if not session.wait_resume(
+                        self, generation, lambda: self.running
+                    ):
+                        break
+                    continue
+                if status == "layout":
+                    session.notify_child_paused(self, generation)
+                    try:
+                        with session.worker_parent_scope(self, generation) as parent_link:
+                            try:
+                                self._process_layout_requests(jlink_link=parent_link)
+                            except Exception:
+                                pass
+                    finally:
+                        session._pause_requested = False
+                        session.resume_event.set()
+                    continue
+                if status == "failed":
+                    return False
+                if status == "lost":
+                    return True
+                if status == "stopped":
+                    break
+            return started_any
+        finally:
+            session.unregister_sampling_worker(self)
+
+    def _run_jlink_sampler_child(self, link, parsed_channels, session=None, generation=None):
+        """Run one sampler child process instance and report why it ended."""
+        if not self._jlink_can_spawn_sampler(link):
+            return "failed"
         plan_channels = [
             {"ch_idx": ch["ch_idx"], "addr": ch["addr"], "width": ch["width"]}
             for ch in parsed_channels
@@ -2707,7 +2791,7 @@ class HighSpeedSamplingWorker(QThread):
                 listener.listen(1)
                 listener.settimeout(12.0)
             except Exception:
-                return False
+                return "failed"
             port = int(listener.getsockname()[1])
             fd, table_path = tempfile.mkstemp(prefix="mcu_hs_table_", suffix=".txt")
             os.close(fd)
@@ -2794,7 +2878,7 @@ class HighSpeedSamplingWorker(QThread):
                     pass
                 connection.settimeout(0.05)
             except Exception:
-                return False
+                return "failed"
             finally:
                 try:
                     listener.close()
@@ -2843,10 +2927,16 @@ class HighSpeedSamplingWorker(QThread):
             last_frame_time = time.perf_counter()
 
             def recv_exact(count):
-                nonlocal watchdog_tripped
+                nonlocal watchdog_tripped, abort_reason
                 chunks = bytearray()
                 while len(chunks) < count:
                     if not self.running:
+                        return None
+                    if session is not None and session.pause_requested(self, generation):
+                        abort_reason = "paused"
+                        return None
+                    if self._jlink_aux_layout_due(aux):
+                        abort_reason = "layout"
                         return None
                     try:
                         part = connection.recv(count - len(chunks))
@@ -2857,7 +2947,8 @@ class HighSpeedSamplingWorker(QThread):
                             return None
                         publish_table()
                         self._service_jlink_auxiliary(
-                            link, wave_items, aux, enable_table=False
+                            link, wave_items, aux, enable_table=False,
+                            enable_layout=False,
                         )
                         continue
                     except OSError:
@@ -2868,6 +2959,13 @@ class HighSpeedSamplingWorker(QThread):
                 return bytes(chunks)
 
             while self.running:
+                if session is not None and session.pause_requested(self, generation):
+                    abort_reason = "paused"
+                    break
+                if self._jlink_aux_layout_due(aux):
+                    abort_reason = "layout"
+                    break
+                self._last_child_started = started
                 header = recv_exact(4)
                 if header is None:
                     break
@@ -2932,9 +3030,13 @@ class HighSpeedSamplingWorker(QThread):
                 if batch:
                     self._emit_or_buffer(batch)
                 publish_table()
-                self._service_jlink_auxiliary(
-                    link, wave_items, aux, enable_table=False
-                )
+            self._last_child_started = started
+            if abort_reason == "paused":
+                return "paused"
+            if abort_reason == "layout":
+                return "layout"
+            if not self.running:
+                return "stopped"
             if self.running and not started:
                 try:
                     stderr_file.seek(0)
@@ -2943,7 +3045,7 @@ class HighSpeedSamplingWorker(QThread):
                     ).strip()
                 except Exception:
                     stderr_text = ""
-                return False
+                return "failed"
             if self.running and (started or watchdog_tripped):
                 reason = (
                     "高速采样子进程无响应，已停止采样"
@@ -2955,13 +3057,13 @@ class HighSpeedSamplingWorker(QThread):
                 self._report_warning(reason)
                 self.is_link_alive = False
                 self._report_link_lost(reason)
-                return True
-            return started
+                return "lost"
+            return "stopped"
         except Exception as exc:  # noqa: BLE001
             if not started:
-                return False
+                return "failed"
             self._report_warning(f"高速采样子进程异常：{exc}")
-            return True
+            return "lost"
         finally:
             self._sampler_connection = None
             self._sampler_process = None

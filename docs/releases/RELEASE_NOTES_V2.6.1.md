@@ -51,6 +51,6 @@ V2.6.1 在 V2.6.0 的稳定性基础上，将 PC 侧高速采样默认切换为*
 
 ## SHA256
 
-- `Mcu_Studio.exe`: `60319ea5869e4bfa892ca2a8df79c3fdced874cdda34d2d2c559475bda53f78e`
-- `Mcu_Studio_Portable_v2.6.1.zip`: `dd7355bf654989b129ad5644e392bebd8307898b1d9de93592149dfdee281cb0`
+- `Mcu_Studio.exe`: `76c5e4172ca6640ca08bcb1bd5f90b46950aad11be88e3d180bf44ebab4a2d6f`
+- `Mcu_Studio_Portable_v2.6.1.zip`: `018a4890c0282cc8e44531bcce228dd607aa658885bbb76e2eaaf0c17a0e4b42`
 - `OpenOCD.zip`: `3a97a6f6e763ea2302fc83dd7d36822d44fd1199537364f12ec4925b8be1d264`

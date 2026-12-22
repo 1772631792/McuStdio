@@ -1857,27 +1857,20 @@ class _RemoteChildLink:
         self.timeout = float(timeout)
         self._seq = 0
 
-    def memory_read8(self, address, size):
-        size = int(size)
-        if size <= 0:
-            return []
-        if size > 65536:
-            raise RuntimeError("remote layout read too large")
+    def _read_chunk(self, address, size, deadline):
         self._seq += 1
         seq = self._seq
         command = f"{seq} R {int(address) & 0xFFFFFFFF} {size}\n"
-        temp_path = f"{self.command_path}.tmp.{seq}"
-        with open(temp_path, "w", encoding="ascii") as handle:
-            handle.write(command)
-        for _attempt in range(30):
+        for _attempt in range(20):
             try:
-                os.replace(temp_path, self.command_path)
+                with open(self.command_path, "w", encoding="ascii") as handle:
+                    handle.write(command)
                 break
             except PermissionError:
-                time.sleep(0.0005)
+                time.sleep(0.0003)
         else:
-            os.replace(temp_path, self.command_path)
-        deadline = time.perf_counter() + self.timeout
+            with open(self.command_path, "w", encoding="ascii") as handle:
+                handle.write(command)
         while time.perf_counter() < deadline:
             try:
                 with open(self.response_path, "r", encoding="ascii") as handle:
@@ -1899,6 +1892,23 @@ class _RemoteChildLink:
                     raise RuntimeError("remote layout read failed: " + " ".join(parts[2:]))
             time.sleep(0.0004)
         raise RuntimeError("remote layout read timeout")
+
+    def memory_read8(self, address, size):
+        size = int(size)
+        if size <= 0:
+            return []
+        deadline = time.perf_counter() + max(0.005, float(self.timeout))
+        output = []
+        remaining = size
+        cursor = int(address)
+        while remaining > 0:
+            if time.perf_counter() >= deadline:
+                raise RuntimeError("remote layout read timeout")
+            chunk = min(remaining, 1024)
+            output.extend(self._read_chunk(cursor, chunk, deadline))
+            cursor += chunk
+            remaining -= chunk
+        return output
 
 
 class HighSpeedSamplingWorker(QThread):
@@ -2111,6 +2121,8 @@ class HighSpeedSamplingWorker(QThread):
                 if openocd_sock is not None:
                     return self._layout_read_openocd(openocd_sock, mem_address, size)
                 if jlink_link is not None:
+                    if getattr(jlink_link, "remote_child_link", False):
+                        jlink_link.timeout = max(0.005, min(0.06, _deadline - time.monotonic()))
                     return self._layout_read_jlink(jlink_link, mem_address, size)
                 raise runtime_objects.LayoutReadError("调试后端不可用")
 
@@ -2740,6 +2752,7 @@ class HighSpeedSamplingWorker(QThread):
                     return started_any
             return started_any
         generation = session.register_sampling_worker(self)
+        self.session_generation = generation
         started_any = False
         try:
             while self.running:
@@ -2860,10 +2873,6 @@ class HighSpeedSamplingWorker(QThread):
             if native_mode and "fast_sampler_rs" in os.path.basename(native_exe or ""):
                 fd, control_in_path = tempfile.mkstemp(prefix="mcu_hs_ctl_in_", suffix=".txt")
                 os.close(fd)
-                try:
-                    os.remove(control_in_path)
-                except OSError:
-                    pass
                 fd, control_out_path = tempfile.mkstemp(prefix="mcu_hs_ctl_out_", suffix=".txt")
                 os.close(fd)
                 remote_link = _RemoteChildLink(control_in_path, control_out_path)

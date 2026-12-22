@@ -21,6 +21,7 @@ data/*.db
 # 临时打包和日志文件
 *.log
 *.tmp
+*.pdb
 
 # 发布附件和旧版重复配置只放 GitHub Release，不进入源码树
 /runtime/OpenOCD*.zip

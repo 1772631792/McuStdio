@@ -18,6 +18,7 @@
 
 use std::env;
 use std::ffi::{c_void, CStr, CString};
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
@@ -25,7 +26,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_CHANNELS: usize = 64;
 const MAX_BLOCKS: usize = 128;
@@ -250,6 +252,7 @@ impl Drop for JLink {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Qpc {
     freq: f64,
 }
@@ -345,6 +348,8 @@ struct SamplerConfig {
     speed_khz: u32,
     interval: f64,
     table_path: String,
+    control_path: String,
+    control_out_path: String,
     channels: Vec<Channel>,
     blocks: Vec<Block>,
 }
@@ -363,6 +368,8 @@ fn read_config() -> Result<SamplerConfig, String> {
     let mut speed_khz = 4000u32;
     let mut interval = 0.0f64;
     let mut table_path = String::new();
+    let mut control_path = String::new();
+    let mut control_out_path = String::new();
     let mut channels: Vec<Channel> = Vec::new();
     let mut channel_count = 0usize;
     let mut blocks: Vec<Block> = Vec::new();
@@ -390,6 +397,8 @@ fn read_config() -> Result<SamplerConfig, String> {
             "speed" => speed_khz = parse_u32(value)?,
             "interval" => interval = parse_f64(value)?,
             "table_path" => table_path = value.to_string(),
+            "control_path" => control_path = value.to_string(),
+            "control_out_path" => control_out_path = value.to_string(),
             "nch" => {
                 channel_count = parse_u32(value)? as usize;
                 if channel_count == 0 || channel_count > MAX_CHANNELS {
@@ -512,6 +521,8 @@ fn read_config() -> Result<SamplerConfig, String> {
         speed_khz,
         interval: interval.max(0.0),
         table_path,
+        control_path,
+        control_out_path,
         channels,
         blocks,
     })
@@ -682,6 +693,8 @@ fn run() -> Result<(), String> {
     let mut table_results: Vec<TableResult> = (0..MAX_TABLE).map(|_| TableResult::empty()).collect();
     let mut table_scratch = vec![0u8; MAX_TABLE * TABLE_DATA_MAX];
     let mut active_requests: Vec<TableRequest> = Vec::new();
+    let mut control_seq: u64 = 0;
+    let mut control_next_check = 0.0f64;
     let mut table_cursor = 0usize;
     let mut table_interval = 0.2f64;
     let mut next_table_due = 0.0f64;
@@ -695,6 +708,80 @@ fn run() -> Result<(), String> {
     let mut next_deadline = perf_anchor;
     let mut batch_count = 0usize;
     let target_interval = config.interval;
+    let control_path = config.control_path.clone();
+    let control_out_path = config.control_out_path.clone();
+    let service_control = move |last_seq: &mut u64, next_check: &mut f64| {
+        if control_path.is_empty() || control_out_path.is_empty() {
+            return;
+        }
+        let now = qpc.now();
+        if now < *next_check {
+            return;
+        }
+        *next_check = now + 0.002;
+        // Command file exists only while a layout read is pending; idle
+        // sampling pays a single cheap metadata check, not a file read/open.
+        if !Path::new(&control_path).exists() {
+            return;
+        }
+        let raw = match fs::read_to_string(&control_path) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let _ = fs::remove_file(&control_path);
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if parts.len() != 4 || parts[1] != "R" {
+            return;
+        }
+        let seq = match parts[0].parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        if seq <= *last_seq {
+            return;
+        }
+        *last_seq = seq;
+        let address = match parts[2].parse::<u32>() {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let size = match parts[3].parse::<u32>() {
+            Ok(value) => value as usize,
+            Err(_) => return,
+        };
+        if size > 65536 {
+            return;
+        }
+        let mut buffer = vec![0u8; size];
+        let result = unsafe {
+            (jlink.api.read_mem)(address, size as u32, buffer.as_mut_ptr() as *mut c_void)
+        };
+        let mut response = String::new();
+        if result == 0 || result == size as i32 {
+            let _ = write!(response, "{seq} OK ");
+            for byte in &buffer {
+                let _ = write!(response, "{byte:02x}");
+            }
+        } else {
+            let _ = write!(response, "{seq} ERR {result}");
+        }
+        response.push('\n');
+        let temp = format!("{control_out_path}.tmp.{}", seq);
+        if fs::write(&temp, response.as_bytes()).is_ok() {
+            let mut stored = false;
+            for _ in 0..20 {
+                if fs::rename(&temp, &control_out_path).is_ok() {
+                    stored = true;
+                    break;
+                }
+                thread::sleep(Duration::from_micros(300));
+            }
+            if !stored {
+                let _ = fs::write(&control_out_path, response.as_bytes());
+                let _ = fs::remove_file(&temp);
+            }
+        }
+    };
 
     loop {
         let cycle_start = qpc.now();
@@ -724,6 +811,7 @@ fn run() -> Result<(), String> {
                 next_deadline = cycle_start;
             }
         }
+        service_control(&mut control_seq, &mut control_next_check);
         let mut rate_value = 0.0f64;
         if cycle_start - rate_window_start >= 0.5 {
             rate_value = rate_rounds as f64 / (cycle_start - rate_window_start);
@@ -897,6 +985,7 @@ fn run() -> Result<(), String> {
                 if now >= next_deadline {
                     break;
                 }
+                service_control(&mut control_seq, &mut control_next_check);
                 if now - last_send >= 0.02 {
                     writer
                         .send(0.0, 0, channel_count, &timestamps, &values, &table_results, 0)

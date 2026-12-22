@@ -1846,6 +1846,61 @@ class CsvExportWriteWorker(QThread):
             self.finished_signal.emit(False, f"CSV 生成失败：{exc}", {"filename": filename})
 
 
+class _RemoteChildLink:
+    """Minimal parent-side proxy that asks the Rust child to read RAM."""
+
+    remote_child_link = True
+
+    def __init__(self, command_path, response_path, timeout=1.0):
+        self.command_path = str(command_path)
+        self.response_path = str(response_path)
+        self.timeout = float(timeout)
+        self._seq = 0
+
+    def memory_read8(self, address, size):
+        size = int(size)
+        if size <= 0:
+            return []
+        if size > 65536:
+            raise RuntimeError("remote layout read too large")
+        self._seq += 1
+        seq = self._seq
+        command = f"{seq} R {int(address) & 0xFFFFFFFF} {size}\n"
+        temp_path = f"{self.command_path}.tmp.{seq}"
+        with open(temp_path, "w", encoding="ascii") as handle:
+            handle.write(command)
+        for _attempt in range(30):
+            try:
+                os.replace(temp_path, self.command_path)
+                break
+            except PermissionError:
+                time.sleep(0.0005)
+        else:
+            os.replace(temp_path, self.command_path)
+        deadline = time.perf_counter() + self.timeout
+        while time.perf_counter() < deadline:
+            try:
+                with open(self.response_path, "r", encoding="ascii") as handle:
+                    response = handle.read().strip()
+            except OSError:
+                response = ""
+            if response:
+                parts = response.split()
+                if len(parts) >= 2 and parts[0] == str(seq):
+                    if parts[1] == "OK":
+                        hex_text = parts[2] if len(parts) >= 3 else ""
+                        try:
+                            data = bytes.fromhex(hex_text)
+                        except ValueError as exc:
+                            raise RuntimeError(f"invalid remote layout response: {exc}") from exc
+                        if len(data) < size:
+                            raise RuntimeError("remote layout read returned too few bytes")
+                        return list(data[:size])
+                    raise RuntimeError("remote layout read failed: " + " ".join(parts[2:]))
+            time.sleep(0.0004)
+        raise RuntimeError("remote layout read timeout")
+
+
 class HighSpeedSamplingWorker(QThread):
     data_received = pyqtSignal(list)
     table_signal = pyqtSignal(dict, object)
@@ -2012,8 +2067,11 @@ class HighSpeedSamplingWorker(QThread):
 
     def _layout_read_jlink(self, link, address, size):
         try:
-            with self.jlink_lock:
+            if getattr(link, "remote_child_link", False):
                 values = link.memory_read8(int(address), int(size))
+            else:
+                with self.jlink_lock:
+                    values = link.memory_read8(int(address), int(size))
             if not values or len(values) < int(size):
                 raise runtime_objects.LayoutReadError("J-Link layout read returned too few bytes")
             return bytes(int(value) & 0xFF for value in values[:int(size)])
@@ -2031,7 +2089,8 @@ class HighSpeedSamplingWorker(QThread):
         self._layout_next_run = time.monotonic() + interval
         if not requests:
             return
-        budget_deadline = time.monotonic() + 0.035
+        remote_layout = bool(getattr(jlink_link, "remote_child_link", False))
+        budget_deadline = time.monotonic() + (0.18 if remote_layout else 0.035)
         for request in requests:
             if time.monotonic() >= budget_deadline:
                 break
@@ -2043,7 +2102,7 @@ class HighSpeedSamplingWorker(QThread):
                     and cache.get("kind") == info.get("kind")):
                 read_fn = None
             calls = [0]
-            deadline = min(budget_deadline, time.monotonic() + 0.02)
+            deadline = min(budget_deadline, time.monotonic() + (0.06 if remote_layout else 0.02))
 
             def read(mem_address, size, _calls=calls, _deadline=deadline):
                 calls[0] += 1
@@ -2776,6 +2835,9 @@ class HighSpeedSamplingWorker(QThread):
         stderr_file = None
         child_temp_dir = ""
         table_path = ""
+        control_in_path = ""
+        control_out_path = ""
+        remote_link = None
         started = False
         stderr_text = ""
         native_exe = self._native_fast_sampler_path()
@@ -2795,6 +2857,17 @@ class HighSpeedSamplingWorker(QThread):
             port = int(listener.getsockname()[1])
             fd, table_path = tempfile.mkstemp(prefix="mcu_hs_table_", suffix=".txt")
             os.close(fd)
+            if native_mode and "fast_sampler_rs" in os.path.basename(native_exe or ""):
+                fd, control_in_path = tempfile.mkstemp(prefix="mcu_hs_ctl_in_", suffix=".txt")
+                os.close(fd)
+                try:
+                    os.remove(control_in_path)
+                except OSError:
+                    pass
+                fd, control_out_path = tempfile.mkstemp(prefix="mcu_hs_ctl_out_", suffix=".txt")
+                os.close(fd)
+                remote_link = _RemoteChildLink(control_in_path, control_out_path)
+                self._last_remote_child_link = remote_link
             speed_khz = int(jlink_connect_speed_khz(self.config))
             device = str(
                 getattr(self.config, "jlink_connect_device", "")
@@ -2811,6 +2884,9 @@ class HighSpeedSamplingWorker(QThread):
                     f"table_path={table_path}",
                     f"nch={len(channel_specs)}",
                 ]
+                if control_in_path:
+                    config_lines.append(f"control_path={control_in_path}")
+                    config_lines.append(f"control_out_path={control_out_path}")
                 for spec in channel_specs:
                     config_lines.append(
                         "ch={ch_idx},{addr},{width},{is_float},{is_signed},{bit_size},{bit_shift}".format(
@@ -2926,6 +3002,17 @@ class HighSpeedSamplingWorker(QThread):
             publish_table()
             last_frame_time = time.perf_counter()
 
+            def service_layout_due():
+                if not self._jlink_aux_layout_due(aux):
+                    return True
+                if remote_link is not None:
+                    try:
+                        self._process_layout_requests(jlink_link=remote_link)
+                    except Exception:
+                        pass
+                    return True
+                return False
+
             def recv_exact(count):
                 nonlocal watchdog_tripped, abort_reason
                 chunks = bytearray()
@@ -2935,7 +3022,7 @@ class HighSpeedSamplingWorker(QThread):
                     if session is not None and session.pause_requested(self, generation):
                         abort_reason = "paused"
                         return None
-                    if self._jlink_aux_layout_due(aux):
+                    if not service_layout_due():
                         abort_reason = "layout"
                         return None
                     try:
@@ -2962,7 +3049,7 @@ class HighSpeedSamplingWorker(QThread):
                 if session is not None and session.pause_requested(self, generation):
                     abort_reason = "paused"
                     break
-                if self._jlink_aux_layout_due(aux):
+                if not service_layout_due():
                     abort_reason = "layout"
                     break
                 self._last_child_started = started
@@ -3069,6 +3156,18 @@ class HighSpeedSamplingWorker(QThread):
             self._sampler_process = None
             if table_path:
                 for stale in (table_path, table_path + ".tmp"):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+            if control_in_path:
+                for stale in (control_in_path, control_in_path + ".tmp"):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+            if control_out_path:
+                for stale in (control_out_path, control_out_path + ".tmp"):
                     try:
                         os.remove(stale)
                     except OSError:

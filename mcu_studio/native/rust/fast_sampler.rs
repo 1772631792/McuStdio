@@ -71,6 +71,8 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentThread() -> *mut c_void;
+    fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
     fn SetPriorityClass(process: *mut c_void, priority: u32) -> i32;
     fn QueryPerformanceFrequency(out: *mut LargeInteger) -> i32;
     fn QueryPerformanceCounter(out: *mut LargeInteger) -> i32;
@@ -317,11 +319,14 @@ impl HighResTimer {
     }
 
     /// Wait for `due_ns` nanoseconds relative from now (0 < due_ns <= 1s).
-    fn wait_ns(&self, due_ns: u64) {
+    fn wait_ns(&self, due_ns: u64) -> bool {
         let due_100ns = -((due_ns / 100).max(1) as i64);
         unsafe {
-            SetWaitableTimer(self.handle, &due_100ns, 0, None, std::ptr::null_mut(), 0);
-            WaitForSingleObject(self.handle, 1000);
+            // Never wait on a stale, unarmed event. Cap the kernel timeout
+            // relative to this slice, not an unconditional 1000 ms.
+            let timeout_ms = ((due_ns + 999_999) / 1_000_000 + 1) as u32;
+            SetWaitableTimer(self.handle, &due_100ns, 0, None, std::ptr::null_mut(), 0) != 0
+                && WaitForSingleObject(self.handle, timeout_ms) == 0
         }
     }
 }
@@ -1788,6 +1793,78 @@ impl FrameWriter {
 
 /* ================================ Main ================================ */
 
+// Keep fractional phase on ordinary late wakes. If at least half a period
+// is already gone, rebase instead of issuing several back-to-back reads.
+fn advance_deadline(previous: i64, started: i64, step: i64) -> i64 {
+    let base = if started - previous > step / 2 { started } else { previous };
+    base + step
+}
+
+#[test]
+fn late_start_does_not_trigger_a_burst() {
+    assert_eq!(advance_deadline(5000, 5100, 5000), 10000);
+    assert_eq!(advance_deadline(5000, 18442, 5000), 23442);
+    assert_eq!(advance_deadline(23442, 23442, 5000), 28442);
+    assert_eq!(advance_deadline(5000, 8100, 5000), 13100);
+}
+
+// Optional recorder for *actual start-to-start* gaps. Export only on shutdown;
+// the sampler never opens a diagnostic file while polling the probe.
+struct GapTrace {
+    path: PathBuf,
+    limit: i64,
+    freq: i64,
+    last: [i64; 7],
+    rows: Vec<(u64, [i64; 8])>,
+}
+
+impl GapTrace {
+    fn new(path: &str, freq: i64, period: f64) -> Option<Self> {
+        if path.is_empty() || env::var("MCU_SAMPLER_TRACE_GAPS").as_deref() != Ok("1") {
+            return None;
+        }
+        Some(Self {
+            path: PathBuf::from(format!("{path}.gaps.csv")),
+            limit: ((period + 0.002) * freq as f64) as i64,
+            freq, last: [0; 7], rows: Vec::with_capacity(2048),
+        })
+    }
+
+    fn begin(&mut self, seq: u64, now: i64) {
+        if seq != 0 && now - self.last[0] >= self.limit && self.rows.len() < 2048 {
+            let mut spans = [0; 8];
+            spans[0] = now - self.last[0];
+            for i in 1..7 {
+                spans[i] = self.last[i] - self.last[i-1];
+            }
+            spans[7] = now - self.last[6];
+            self.rows.push((seq - 1, spans));
+        }
+        self.last[0] = now;
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let mut file = BufWriter::new(File::create(&self.path)?);
+        writeln!(file, "seq,gap_us,control_us,read_us,decode_us,table_us,send_us,wait_us,other_us")?;
+        for (seq, spans) in &self.rows {
+            write!(file, "{seq}")?;
+            for ticks in spans {
+                write!(file, ",{:.1}", *ticks as f64 * 1e6 / self.freq as f64)?;
+            }
+            writeln!(file)?;
+        }
+        file.flush()
+    }
+}
+
+impl Drop for GapTrace {
+    fn drop(&mut self) {
+        if let Err(error) = self.save() {
+            eprintln!("gap trace: {error}");
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let config = read_config()?;
     let stream = TcpStream::connect(("127.0.0.1", config.port))
@@ -1797,7 +1874,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot set TCP_NODELAY: {e}"))?;
 
     let clock = Clock::new()?;
-    let wait_timer = HighResTimer::new();
+    let mut wait_timer = HighResTimer::new();
     // 1 ms scheduler tick keeps the control/IPC helper threads responsive; the
     // sampling thread itself sleeps with the high-resolution timer above.
     let _timer_resolution = TimerResolution::acquire();
@@ -1898,6 +1975,7 @@ fn run() -> Result<(), String> {
         },
     );
     let mut wait_start_ticks: i64;
+    let mut trace = GapTrace::new(&config.record_path, clock.freq, target_interval);
     let recorder = if config.record_path.is_empty() {
         None
     } else {
@@ -1909,8 +1987,14 @@ fn run() -> Result<(), String> {
         )?)
     };
 
+    // Do not elevate disk, IPC or DLL helper threads. A single notch above
+    // their priority leaves system real-time levels untouched.
+    if env::var("MCU_SAMPLER_THREAD_BOOST").as_deref() != Ok("0") {
+        unsafe { SetThreadPriority(GetCurrentThread(), 1); }
+    }
     loop {
         let cycle_ticks = clock.ticks();
+        if let Some(t) = &mut trace { t.begin(produced_seq, cycle_ticks); }
         let cycle_start_for_stats = if stats.enabled {
             Some(clock.ticks())
         } else {
@@ -2065,13 +2149,7 @@ fn run() -> Result<(), String> {
             deadline_accum += interval_ticks_f;
             let step = deadline_accum.round() as i64;
             deadline_accum -= step as f64;
-            next_deadline_ticks += step;
-            if next_deadline_ticks <= cycle_ticks
-                && (cycle_ticks - next_deadline_ticks) as f64 > interval_ticks_f
-            {
-                next_deadline_ticks = cycle_ticks;
-                deadline_accum = 0.0;
-            }
+            next_deadline_ticks = advance_deadline(next_deadline_ticks, cycle_ticks, step);
         }
 
         /* ---- Low-rate table reads: strict waveform priority + time budget ---- */
@@ -2083,6 +2161,9 @@ fn run() -> Result<(), String> {
             let base_cursor = cursor;
             let mut total_bytes = 0u32;
             while table_results_count < 8 && total_bytes < 1024 {
+                if target_interval == 0.0 && table_results_count > 0 {
+                    break;
+                }
                 if target_interval > 0.0 {
                     let remaining_future = next_deadline_ticks - clock.ticks();
                     if (remaining_future as f64) < 0.00035 * clock.freq as f64 {
@@ -2123,9 +2204,9 @@ fn run() -> Result<(), String> {
             if table_results_count == 0 {
                 // First-read guarantee for newly visible table fields.
                 let mut scanned = 0usize;
-                let mut bytes = 0u32;
                 let mut cursor = table_cursor % request_total;
-                while table_results_count < 8 && bytes < 1024 && scanned < request_total {
+                // Never force eight extra USB transactions into a saturated cycle.
+                while table_results_count == 0 && scanned < request_total {
                     let index = cursor % request_total;
                     cursor += 1;
                     scanned += 1;
@@ -2160,20 +2241,27 @@ fn run() -> Result<(), String> {
                     );
                     active_requests[index].done = true;
                     table_results_count += 1;
-                    bytes += size;
                 }
                 if table_results_count > 0 {
                     table_cursor = cursor % request_total;
                 }
             }
             if !active_requests.is_empty() {
-                next_table_due = clock.ticks() + (table_interval * clock.freq as f64) as i64;
+                // Spread first values over cycles instead of delaying each
+                // unseen row by an entire table refresh interval.
+                let delay = if table_results_count != 0 && active_requests.iter().any(|r| !r.done) {
+                    table_interval.min(0.005)
+                } else {
+                    table_interval
+                };
+                next_table_due = clock.ticks() + (delay * clock.freq as f64) as i64;
             }
         }
         if stats.enabled {
             stats.record(PHASE_TABLE, clock.ticks_to_ns(clock.ticks() - table_t0));
         }
 
+        let table_end = if trace.is_some() { clock.ticks() } else { table_t0 };
         /* ---- Rate window ---- */
         let mut rate_value = 0.0f64;
         let since_rate = clock.ticks() - rate_window_start;
@@ -2294,11 +2382,19 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("heartbeat send failed: {e}"))?;
                     last_send_ticks = now;
                 }
-                let remaining_ticks = next_deadline_ticks - now;
+                // Servicing control requests and heartbeat sends may already
+                // have consumed the entire remaining budget.
+                let remaining_ticks = next_deadline_ticks - clock.ticks();
+                if remaining_ticks <= 0 {
+                    break;
+                }
                 let remaining_ns = clock.ticks_to_ns(remaining_ticks);
                 if let Some(timer) = wait_timer.as_ref() {
                     if remaining_ns > spin_ns + 120_000 {
-                        timer.wait_ns(remaining_ns - spin_ns);
+                        if !timer.wait_ns(remaining_ns - spin_ns) {
+                            wait_timer = None;
+                            continue;
+                        }
                         let after_sleep = clock.ticks();
                         if after_sleep > next_deadline_ticks {
                             let late_ns = clock.ticks_to_ns(after_sleep - next_deadline_ticks);
@@ -2327,6 +2423,10 @@ fn run() -> Result<(), String> {
 
         /* ---- Deadline miss accounting ---- */
         let after_cycle = clock.ticks();
+        if let Some(t) = &mut trace {
+            t.last = [cycle_ticks, read_t0, decode_t0, table_t0, table_end,
+                      wait_start_ticks, after_cycle];
+        }
         if target_interval > 0.0 && after_cycle > next_deadline_ticks {
             let late_ns = clock.ticks_to_ns(after_cycle - next_deadline_ticks);
             if late_ns > 100_000 {

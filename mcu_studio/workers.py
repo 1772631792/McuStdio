@@ -1730,7 +1730,7 @@ class HistoryQueryWorker(QThread):
             for path in self.variables:
                 envelope = []
                 for reader in readers:
-                    segment = reader.envelope_variable(path, self.start_ms, self.end_ms, self.max_points)
+                    segment = reader.envelope_variable(path, self.start_ms, self.end_ms, self.max_points, mark_gaps=True)
                     if not segment:
                         continue
                     if envelope:

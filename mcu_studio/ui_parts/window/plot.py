@@ -1,5 +1,6 @@
 """Waveform/FFT rendering, measurements, cursors and plot context menus."""
 
+from ...history_recording import gap_threshold_ms
 from ..common import (
     DEFAULT_FFT_SETTINGS,
     HistoryQueryWorker,
@@ -205,6 +206,22 @@ def _plot_envelope(x_values, y_values, max_points=4000, fast=False):
         x_values[indices], y_values[indices], point_column, column_first,
         column_last, bin_index[starts], minimum, maximum, float(bin_width),
     )
+
+
+def _mark_raw_gaps(x, y, timestamps, count):
+    """Break the display path only. Leave the source buffers and exports intact."""
+    if x is None or len(x) < 2:
+        return x, y
+    delta = np.diff(x)
+    if not np.any(delta > 5.0):
+        return x, y
+    tail = timestamps[max(0, count - 129):count]
+    limit = gap_threshold_ms(np.diff(np.asarray(tail, dtype=float)))
+    indices = np.flatnonzero(delta > limit)
+    if not indices.size:
+        return x, y
+    return (np.insert(x, indices + 1, x[indices] + delta[indices] * 0.5),
+            np.insert(y, indices + 1, np.nan))
 
 
 def _render_segments(x, y, budget, px_per_y):
@@ -2112,7 +2129,8 @@ class _WindowPlotMixin:
             start_idx = self._plot_find_start(t_data, mem_start, count)
             end_idx = count if follow_live else self._plot_find_end(t_data, max_x, count)
             if end_idx > start_idx:
-                mem_part = self._plot_data_view(t_data, v_data, start_idx, end_idx)
+                tx, vy = self._plot_data_view(t_data, v_data, start_idx, end_idx)
+                mem_part = _mark_raw_gaps(tx, vy, t_data, count)
         if history_part is not None and mem_part is not None and mem_part[0] is not None:
             mem_x, mem_y = mem_part
             if len(mem_x) > 120_000 and np.isfinite(mem_y).all():

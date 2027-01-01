@@ -168,7 +168,7 @@ class RecordingBrowser(QDialog):
         start, end = self.graph.viewRange()[0]
         variable = self.channels.currentText()
         pixels = max(256, self.graph.width())
-        self.submit(lambda: reader.envelope_variable(variable, start, end, pixels), self.drawn)
+        self.submit(lambda: reader.envelope_variable(variable, start, end, pixels, mark_gaps=True), self.drawn)
 
     def drawn(self, generation, points, error):
         if generation == self.generation:

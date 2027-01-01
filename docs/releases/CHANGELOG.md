@@ -1,5 +1,13 @@
 # 更新记录
 
+## [2.6.2] - 2027-01-01
+
+- **全速原始录波与历史回看（解除 200 Hz 上限）**：Rust 采样子进程新增独立记录线程，按批次全速写入分块 `.mcraw`（`MCRW` 头 / `CHK1` 数据块 / `END1` footer + CRC32，64 位序列号 + QPC 时间戳），有界队列满时显式计数不阻塞采样；`history_recording.py` 提供读取/完整性校验/像素 Min/Max 保序概览/全速 CSV 导出；`raw_recordings` 表自动建表索引。新增波形右键“全速录波历史…”浏览器与 `tools/validate_recording_ui.py`、`tools/benchmark_raw_recording.py`、`tools/validate_history_recording.py`。
+- **4000/8000 kHz 实机全速录波验证**：每档 6 场景各 180 s，保存完整率 100%，CRC 通过，序列无缺口/重复/丢弃，CSV 行数等于保存组数；4000 kHz 1ch≈4.35 kHz、8ch≈2.66 kHz、16ch≈1 kHz、4ch≈1.24 kHz；8000 kHz 约 4.51/2.80/1.00/1.36 kHz（4/8 通道 +5%~10%）。`.mcraw` 文件头 flags 位 0 标记含独立生产计数。录波浏览器/回看/暂停恢复与多分段查询通过离屏 Qt 回归。
+- **采样链路第二轮优化**：有界无阻塞帧队列（Mutex+Condvar，容量 8–64 帧，丢弃计数）、FSM2 帧与端到端完整性统计、严格 `JLINKARM_ReadMem/ReadMemEx` 返回值必须等于请求字节数（Rust/Python/C 回退统一）、按周期 150/350 us 固定自旋窗口（移除自适应自旋增长，200 Hz CPU 降至约 4–12%，1000 Hz 约 8.6%）、按 SWD 速度选择读块成本表；新增 `docs/12`–`docs/13` 与 `tools/benchmark_perf_matrix.py`、`tools/benchmark_swd_speed.py`。SWD 时钟扫描：4/6/8/10 MHz 稳定，12 MHz 出现读取失败，15 MHz 短测稳定但实际增益小，默认保持 4000 kHz 并支持 8000 kHz。
+- **长间隔定位与调度修复**：新增采样阶段追踪与 `--trace-gaps` 诊断（最长延迟定位到读取阶段）；采样线程相对辅助线程提高一级优先级（`MCU_SAMPLER_THREAD_BOOST=0` 关闭）、超过半周期才采样时从实际起点重排、满负载下表格新字段每轮最多强制读取一项、控制/心跳后重算等待；实时图与历史图按原始采样间隔识别长间隔并断线显示（不改原始数据与 CSV）；新增 `docs/15`、`docs/16` 实测记录。
+- **测试与兼容**：`validate_project.py` 500 组、MCP 42/42、`validate_history_recording.py` 25/25、`validate_recording_ui.py` 与 `main.py --self-test` 通过；旧数据库自动升级新增 `raw_recordings` 表，旧 SQLite 历史、配置与操作方式保持兼容。
+
 ## [2.6.1] - 2026-12-21
 
 - **控制命令检查开销优化 + 验收观测修复（按 AI-Review 复核）**：Rust 控制文件改为固定复用文件（不再每次新建/重命名临时文件），空闲 20 ms 轮询、收到命令后 1 s 内 1 ms 轮询；单次读上限 4 KiB，父侧 `_RemoteChildLink` 按 1024 B 分块、单次超时受布局剩余预算约束，布局远程读延迟 p50≈4.6 ms / max≈14 ms（4 B 帧正确、采样不中断无 lost）。`tools/acceptance_single_session.py` 重写：等待新 worker/稳定目标/子进程 PID/首帧，校验 worker 代次、进程未替换、未断线、父 opened()==False，计时后冻结时间戳，结果在 teardown 前输出，独立记录 stop/close/exit 阶段并带 8 s 看门狗；4 MHz 120 s 超时已消除（stop 65–79 ms、close 0–2.4 ms）。新验收：4 MHz 60s×2 为 3941.6/3981.4 Hz、≥1 ms 34/37 次每分钟（较基线 3170/61：+24%/+26%、-44%/-39% 双达标）；4 MHz 120s 3863.7 Hz、≥1 ms 54/min（吞吐 +21.9% 达标，长间隔仅降 11.5% 未达 -30%）；8 MHz 60s×3 为 4049.9/3958.4/4105.4 Hz、≥1 ms 43/96/49 次每分钟（吞吐均值 +17.8% 达标，≥1 ms 均值 62.7 未降反升，未达标）；全部六轮 valid=true、无 lost、父连接采样期关闭。ETW/WPR 尚未采集分析。

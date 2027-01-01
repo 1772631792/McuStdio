@@ -19,6 +19,7 @@ import json
 import math
 import os
 import struct
+from statistics import median
 import time
 
 HEADER_MAGIC = 0x5752434D
@@ -56,6 +57,14 @@ def _crc32_update(crc, data):
             for _ in range(8):
                 crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
         return crc & 0xFFFFFFFF
+
+
+def gap_threshold_ms(intervals):
+    """Only flag gaps far outside the measured raw cadence, never pixel spacing."""
+    positive = [float(dt) for dt in intervals if dt > 0 and math.isfinite(dt)]
+    if len(positive) < 4:
+        return math.inf
+    return max(5.0, 2.0 * median(positive))
 
 
 class RawHistoryReader:
@@ -255,22 +264,33 @@ class RawHistoryReader:
                 break
         return rows
 
-    def envelope_variable(self, variable, start_ms, end_ms, max_points=4096, start_time_epoch=None):
+    def envelope_variable(self, variable, start_ms, end_ms, max_points=4096,
+                          start_time_epoch=None, mark_gaps=False):
         """Pixel-like min/max envelope preserving chronological first-occurrence order."""
         if max_points <= 1:
             max_points = 2
         span = max(1e-9, float(end_ms) - float(start_ms))
         buckets = {}
         last_point = None
+        gaps = {}
+        limit = math.inf
+        if mark_gaps:
+            # Estimate on original timestamps, including when zoomed into a gap.
+            head = self.read_variable(variable, start_time_epoch=start_time_epoch, max_samples=129)
+            limit = gap_threshold_ms(b[0] - a[0] for a, b in zip(head, head[1:]))
         for stamp, value in self.iter_variable(variable, start_ms, end_ms, start_time_epoch):
             if not math.isfinite(value):
                 continue
-            last_point = (stamp, value)
+            previous, last_point = last_point, (stamp, value)
             index = int((stamp - start_ms) / span * max_points)
             if index < 0:
                 index = 0
             elif index >= max_points:
                 index = max_points - 1
+            if previous and stamp - previous[0] > limit:
+                # Bound memory even for long, heavily interrupted captures.
+                if index not in gaps or stamp - previous[0] > gaps[index][0]:
+                    gaps[index] = (stamp - previous[0], previous, last_point)
             entry = buckets.get(index)
             if entry is None:
                 buckets[index] = [stamp, value, stamp, value, stamp, value]  # first, min, max
@@ -294,6 +314,13 @@ class RawHistoryReader:
                 out.append((stamp, value))
         if last_point is not None and out[-1] != last_point:
             out.append(last_point)
+        if gaps:
+            points = dict(out)
+            for _, left, right in gaps.values():
+                points[left[0]] = left[1]
+                points[(left[0] + right[0]) / 2] = math.nan
+                points[right[0]] = right[1]
+            return sorted(points.items())
         return out
 
     def export_csv(self, output_path, start_ms=None, end_ms=None, variables=None, start_time_epoch=None):

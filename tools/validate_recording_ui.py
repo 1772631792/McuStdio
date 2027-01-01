@@ -15,7 +15,7 @@ from PyQt6.QtCore import QThreadPool
 from mcu_studio import core, ui
 from mcu_studio.history_recording import RawHistoryReader
 from mcu_studio.ui_parts.recording_browser import RecordingBrowser
-from mcu_studio.ui_parts.window.plot import _plot_envelope, _render_segments
+from mcu_studio.ui_parts.window.plot import _plot_envelope, _render_segments, _mark_raw_gaps
 from mcu_studio.workers import HistoryQueryWorker, CsvExportPrepareWorker
 from validate_history_recording import write_raw
 
@@ -159,6 +159,16 @@ def main():
             a, b = _plot_envelope(x, y, 16, fast=True)[:2]
             assert list(a[b != 0]) == [2, 3] and list(b[b != 0]) == [100, -100]
             print("PASS exact dense spike timing", flush=True)
+            for period in (0.25, 1.0, 5.0, 20.0):
+                raw = np.arange(100, dtype=float) * period
+                buf = core.SampleBuffer(raw)
+                values = np.sin(raw)
+                assert _mark_raw_gaps(raw, values, buf, 100)[0] is raw
+                raw[50:] += 13.0 if period < 10 else 60
+                xx, yy = _mark_raw_gaps(raw, values, core.SampleBuffer(raw), 100)
+                assert np.isnan(yy[50]) and np.array_equal(xx[np.isfinite(yy)], raw)
+                assert np.array_equal(yy[np.isfinite(yy)], values)
+            print("PASS live display splits long gaps without altering samples", flush=True)
             from mcu_studio.workers import HighSpeedSamplingWorker
             from types import SimpleNamespace
             stub = SimpleNamespace(record_paths=[path], record_path=path)

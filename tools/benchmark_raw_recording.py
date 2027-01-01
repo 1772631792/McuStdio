@@ -9,6 +9,7 @@ and simple software-artifact checks.  Does not flash/reset/write the target.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -236,6 +237,13 @@ def run_scenario(app, config, database, stats_dir, name, names, target_hz, secon
         "integrity": integrity,
         "raw": raw_result,
     }
+    trace_path = Path(record_path + ".gaps.csv")
+    if trace_path.is_file():
+        with trace_path.open(newline="", encoding="ascii") as trace:
+            result["gap_trace"] = [
+                {k: int(v) if k == "seq" else float(v) for k, v in row.items()}
+                for row in csv.DictReader(trace)
+            ]
     if os.path.isfile(record_path):
         try:
             os.remove(csv_path)
@@ -252,7 +260,13 @@ def main():
                         help="Scale scenario durations (1.0 = full 180 s requirement)")
     parser.add_argument("--warmup", type=float, default=0.8)
     parser.add_argument("--json", default="")
+    parser.add_argument("--case", choices=[item[0] for item in SCENARIOS],
+                        help="Limit diagnosis to one scenario")
+    parser.add_argument("--trace-gaps", action="store_true",
+                        help="Save per-phase timings for cycles >= target period + 2 ms")
     args = parser.parse_args()
+    if args.trace_gaps:
+        os.environ["MCU_SAMPLER_TRACE_GAPS"] = "1"
     app = QCoreApplication.instance() or QCoreApplication([])
     config = bm.load_config(args.db)
     config.adapter_speed_khz = int(args.speed)
@@ -269,6 +283,8 @@ def main():
         "cases": [],
     }
     for name, names, target_hz, seconds in SCENARIOS:
+        if args.case and name != args.case:
+            continue
         seconds = max(1.0, seconds * args.scale)
         print(f"RUN speed={args.speed} {name} {seconds:.1f}s", flush=True)
         result = run_scenario(

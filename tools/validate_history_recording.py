@@ -147,6 +147,15 @@ def main():
     check("envelope retains consecutive spikes", 2.5e6 in env_values)
     check("envelope chronological", all(b >= a for a, b in zip(env_times, env_times[1:])))
 
+    marked = reader.envelope_variable("spike", 0, (timestamps[-1] - start) * 1000, 640,
+                                      mark_gaps=True)
+    breaks = [t for t, value in marked if math.isnan(value)]
+    check("recording splits actual gap before downsampling", len(breaks) == 1
+          and (timestamps[699] - start) * 1000 < breaks[0] < (timestamps[700] - start) * 1000)
+    check("a sparse display envelope alone does not cause gaps",
+          sum(math.isnan(v) for _, v in reader.envelope_variable(
+              "sine", 0, 3000, 10, mark_gaps=True)) == 1)
+
     # Full CSV export: row count and values equal raw samples (no downsampling).
     csv_path = os.path.join(tmp, "export.csv")
     exported = reader.export_csv(csv_path)

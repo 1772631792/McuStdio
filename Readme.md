@@ -1,10 +1,10 @@
-# MCU Live Watch Studio V2.6.1
+# MCU Live Watch Studio V2.6.2
 
 用于 Cortex-M 的实时变量监视、在线调参、波形分析和固件烧录工具。
 
 软件读取 ELF/AXF 中的符号和 DWARF 调试信息，通过 SEGGER J-Link DLL 或 OpenOCD 读写 MCU 内存。固件不需要增加串口协议，普通变量监视也不依赖断点。适用于电机控制、数字电源、PID 调参、传感器和现场测试。
 
-![MCU Live Watch Studio V2.6.1 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
+![MCU Live Watch Studio V2.6.2 多变量滑动调参与实时波形](assets/screenshots/v2-workspace-sliders.png)
 
 | 需求 | 对应功能 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 目录
 
-- [V2.6.1 重点更新](#v261-重点更新)
+- [V2.6.2 重点更新](#v262-重点更新)
 - [下载与版本选择](#下载与版本选择)
 - [五分钟开始使用](#五分钟开始使用)
 - [功能说明](#功能说明)
@@ -28,31 +28,30 @@
 - [AI 接入教程（HTTP + MCP）](#ai-接入教程http--mcp)
 - [源码运行、校验与打包](#源码运行校验与打包)
 
-## V2.6.1 重点更新
+## V2.6.2 重点更新
 
-- **默认切换无第三方依赖 Rust 高速采样**：`mcu_studio/native/rust/fast_sampler.rs`（仅 std + kernel32 FFI，无 Cargo crate）默认优先，C `mcu_studio/native/c/fast_sampler.c` 与 Python 依次回退；`MCU_STUDIO_NATIVE_SAMPLER=0` 强制 Python、`=c` 强制 C。
-- **Rust 与 C 节拍完全对齐**：移除 Rust 独有的 `timeBeginPeriod(1)`，等待循环用 `Sleep` 毫秒截断 + 1.5 ms 尾部自旋 + 20 ms 心跳；实测 30/200/500/1000 Hz 上报与 C 一致且稳定无跳动。
-- **内存/资源安全**：缓冲预分配与边界检查，`Drop` 自动释放私有 J-Link DLL 副本、临时目录、TCP、句柄；隔离多进程 J-Link 会话。
-- **采样期间单一 J-Link 物理会话**：高速采样时只有采样子进程持有 J-Link，主窗口保留逻辑连接但释放物理句柄；写值、读内存、复位等父端操作经同一门锁串行暂停/重连/恢复，避免双连接争抢。实测 4 MHz 连续采样由约 3.17 kHz 提升到约 4.07 kHz，≥1 ms 长间隔下降约 67%。
-- **连续操作与布局读不打断采样**：父端 300 ms 突发窗口内连续写/读复用已打开的会话，不反复暂停重连；运行期结构体/容器布局扫描转发给持有探针的 Rust 子进程在采样间隙完成，波形不中断。
-- **打包升级**：`build.py` 自动从 `mcu_studio/native/{c,rust}` 编译两个原生采样程序，`build_portable.py` 与 spec 同时入包。
-- **继承 V2.6.0**：私有 DLL 隔离、看门狗/立即回收/关闭预算、首次表格初值、导出末尾 GIL 卡顿修复、4/8 MHz 档、固件 RAM 环形缓冲模式等，详见 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md) 与 [V2.6.1 发布说明](docs/releases/RELEASE_NOTES_V2.6.1.md)。
-- 数据库结构未变化，V2.6.0 及更早版本配置数据库可直接使用。
+- **全速原始录波（解除 200 Hz 历史限制）**：Rust 采样子进程内置独立记录线程，按批次把每个成功采样组写入分块二进制 `.mcraw`（含 64 位序列号、QPC 真实时间戳、CRC32 与结束汇总）；有界队列满时显式计数不阻塞采样。实测 4000/8000 kHz 各 6 个场景 100% 落盘、零缺口/重复/丢弃，重读文件与 CSV 导出行数、采样组数逐项一致。
+- **全速录波回看与导出**：波形区域右键“全速录波历史…”可浏览当前及历史 `.mcraw` 文件，支持变量切换、缩放、拖动、刷新、导出 CSV；暂停显示期间继续采样与写盘，恢复后跟随最新数据；历史查询和 CSV 导出优先使用原始录波，旧 SQLite 200 Hz 数据继续兼容回退。
+- **长间隔识别与调度修复**：实时波形与回看按原始采样间隔识别长间隔并断开连线（不推断点数、不改原始数据/CSV）；采样线程相对辅助线程提高一级优先级，超过半个周期未采样时从实际起点重排下一次，满负载下表格新字段每轮最多强制读取一项，避免超期后集中补采。
+- **第二轮采样引擎优化**：有界无阻塞帧队列与 `FSM2` 帧（64 位序列号 + 累计生产/丢弃/溢出/读错误计数），端到端完整性统计（采样组/变量值/显示/落盘严格区分）；严格校验 `JLINKARM_ReadMem` 返回值必须等于请求字节数；按周期 150/350 us 固定自旋窗口降低 CPU；按 SWD 速度选择读块成本模型。200 Hz 多变量 CPU 降至约 4–12%，p99 约 5.2 ms。
+- **4000/8000 kHz 实机验证**：4000 kHz 单通道约 4.35 kHz、8 通道连续约 2.66 kHz、16 通道混合约 1 kHz、4 通道闭环约 1.24 kHz；8000 kHz 分别约 4.51 / 2.80 / 1.00 / 1.36 kHz，4/8 通道提升约 5–10%，两档均稳定（偶发 Windows/USB 长尾间隔保留在原始数据中并可显示）。
+- **继承 V2.6.1**：默认无第三方依赖 Rust 子进程、单一 J-Link 物理会话、C/Python 回退、4/8 MHz 档、布局读转发等；详见 [V2.6.1 发布说明](docs/releases/RELEASE_NOTES_V2.6.1.md) 与 [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)。
+- 数据库自动新增 `raw_recordings` 索引表，旧数据库、变量绑定、滑条设置与配置档可直接沿用；`docs/14`–`docs/16` 记录完整实测与长间隔复测。
 
 ## 下载与版本选择
 
-[MCU Live Watch Studio V2.6.1 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.6.1) 提供以下附件：
+[MCU Live Watch Studio V2.6.2 Release](https://github.com/1772631792/McuStdio/releases/tag/v2.6.2) 提供以下附件：
 
 | 附件 | 适合谁 | 是否包含 OpenOCD | 使用方式 |
 | --- | --- | --- | --- |
-| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
-| [Mcu_Studio_Portable_v2.6.1.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/Mcu_Studio_Portable_v2.6.1.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
-| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
-| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.6.1/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
+| [Mcu_Studio.exe](https://github.com/1772631792/McuStdio/releases/download/v2.6.2/Mcu_Studio.exe) | 已安装 SEGGER J-Link Software，或希望自行配置 OpenOCD 的用户 | 否 | 下载后直接运行 |
+| [Mcu_Studio_Portable_v2.6.2.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.2/Mcu_Studio_Portable_v2.6.2.zip) | 希望解压即用，或使用 ST-Link、CMSIS-DAP/DAPLink 的用户 | 是 | 完整解压后运行目录中的 EXE |
+| [OpenOCD.zip](https://github.com/1772631792/McuStdio/releases/download/v2.6.2/OpenOCD.zip) | 给单文件版补充 OpenOCD 运行环境（已包含 scatter 补丁） | 仅 OpenOCD | 放到单文件版旁边解压 |
+| [SHA256SUMS.txt](https://github.com/1772631792/McuStdio/releases/download/v2.6.2/SHA256SUMS.txt) | 校验下载文件完整性 | — | 用 `Get-FileHash` 对比校验值 |
 
 ### 便携版怎么用
 
-1. 下载 `Mcu_Studio_Portable_v2.6.1.zip`。
+1. 下载 `Mcu_Studio_Portable_v2.6.2.zip`。
 2. 完整解压到一个可写目录，不要只从压缩包中单独拖出 EXE。
 3. 运行 `Mcu_Studio/Mcu_Studio.exe`。
 4. 如需桌面图标，双击同目录的 `Create_Desktop_Shortcut.cmd`，它会创建名为 `Mcu_Studio` 的快捷方式。
@@ -208,11 +207,11 @@ Mcu_Studio/
 
 ### 历史记录与 CSV
 
-- 高频原始波形保存在内存，用于当前视图和即时分析。
-- 后台线程把每个变量最高约 200 Hz 的长期历史批量写入 SQLite，不会逐点阻塞界面。
-- 历史总量自动限制在约 100 万行，避免数据库无限增长。
-- CSV 导出会合并数据库历史和内存中的最新尾部，并按时间去重。
-- 多个绑定变量可以一次合并导出到一个 CSV：第一列是 `time_ms`，之后每列对应一个变量，按时间戳对齐，缺失值留空。
+- 开始采样后 Rust 采样子进程自动按全速把每个采样组写入分块原始录波文件 `.mcraw`（含真实 QPC 时间戳、序列号、CRC32 与 sidecar 元数据），不再受 SQLite 200 Hz 限制；实时波形、后台写盘和历史回看互不阻塞。
+- 暂停显示不会停止采样或全速录波；波形右键“全速录波历史…”可打开当前或历史 `.mcraw` 分段文件进行变量切换、缩放、拖动和导出 CSV。
+- 历史回看与 CSV 导出优先读取 `.mcraw` 全速原始数据；旧版本 SQLite 200 Hz 概览作为回退兼容，旧历史仍可正常查看。
+- SQLite 仍保存项目配置、变量、采样会话、录波索引与 200 Hz 概览，数据库总量受控，不逐点写入全速原始数据。
+- 多个绑定变量可以一次合并导出到一个 CSV：第一列是 `time_ms`，之后每列对应一个变量，按时间戳对齐，缺失值留空；导出使用原始采样值，不使用绘图降采样结果。
 - 波形/变量树右键“清空历史采样数据…”会删除当前配置档数据库中的波形/采样历史，同时清空当前屏幕与内存中已采样的波形并重置时间基准；删除与数据库压缩在后台线程执行，界面不会卡顿。清空后相当于重新开始记录：时间从 0 重新计数，后续采样继续保存，多变量合并导出仍按时间戳对齐，不会出现某列有值、某列为空或列错位。配置档、变量绑定、滑条设置和调试连接保留；V2.5.5 及更早版本保存的配置数据库结构不变，可直接沿用。
 - 正常关闭数据库后会清理 SQLite WAL/SHM 边车文件，持久状态保持为一个主数据库。
 
@@ -464,7 +463,7 @@ python .\build_portable.py
 
 ```powershell
 python .\release.py --dry-run   # 检查令牌、产物与连通性
-python .\release.py             # 创建/更新 v2.6.1 Release 并上传附件
+python .\release.py             # 创建/更新 v2.6.2 Release 并上传附件
 ```
 
 旧的可视化上传工具仍然可用：
@@ -486,9 +485,11 @@ McuStdio/
 ├─ mcu_studio/                   # 程序实现
 │  ├─ core.py                    # ELF/DWARF、数据库、配置、探针发现
 │  ├─ workers.py                 # 全部后台线程
+│  ├─ history_recording.py       # 全速 .mcraw 录波读写/概览/CSV 导出
 │  ├─ spectrum.py                # FFT 计算
 │  ├─ ai_bridge.py               # 本机 HTTP 控制接口（AI 接入）
 │  ├─ ui.py                      # UI 门面（re-export）
+│  ├─ recording_browser.py       # 全速录波历史浏览器
 │  └─ ui_parts/                  # UI 实现：主题、控件、对话框、窗口 Mixin
 ├─ assets/                       # 图标与 README 截图
 ├─ mcp/                          # 全部 MCP/Agent 接入代码（服务器、工具、客户端配置、CLI、测试）
@@ -509,6 +510,7 @@ McuStdio/
 - [UI 功能与调试性能测试报告](docs/10-UI功能与调试性能测试报告.md)
 - [固件高速缓存采集接口](firmware/README.md)
 - [MCP 目录与手动接入说明](mcp/README.md)
+- [V2.6.2 发布说明](docs/releases/RELEASE_NOTES_V2.6.2.md)
 - [V2.6.1 发布说明](docs/releases/RELEASE_NOTES_V2.6.1.md)
 - [V2.6.0 发布说明](docs/releases/RELEASE_NOTES_V2.6.0.md)
 - [V2.5.9 发布说明](docs/releases/RELEASE_NOTES_V2.5.9.md)

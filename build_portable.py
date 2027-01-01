@@ -63,7 +63,6 @@ def main() -> int:
     shutil.copytree(OPENOCD_SOURCE, bundled_openocd, dirs_exist_ok=True)
     for native_name in ("fast_sampler.exe", "fast_sampler_rs.exe"):
         native_sampler = build.PROJECT_ROOT / "runtime" / native_name
-    if native_sampler.is_file():
         if native_sampler.is_file():
             shutil.copy2(native_sampler, release_dir / "runtime" / native_name)
     (release_dir / "data").mkdir(exist_ok=True)

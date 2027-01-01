@@ -35,6 +35,6 @@ V2.6.2 以**全速原始录波与可靠历史回看**为核心：Rust 采样子�
 
 ## SHA256
 
-- `Mcu_Studio.exe`: `待发布时由 release.py 回填`
-- `Mcu_Studio_Portable_v2.6.2.zip`: `待发布时由 release.py 回填`
-- `OpenOCD.zip`: `待发布时由 release.py 回填`
+- `Mcu_Studio.exe`: `ed4a3517f0e10601d35aee51bc0b140ec57a159db028c272004aa71b3cb9d815`
+- `Mcu_Studio_Portable_v2.6.2.zip`: `dd50aedef388ae18c687f3e6f684b65557de92379df86f618240f537e1f2a51c`
+- `OpenOCD.zip`: `3a97a6f6e763ea2302fc83dd7d36822d44fd1199537364f12ec4925b8be1d264`

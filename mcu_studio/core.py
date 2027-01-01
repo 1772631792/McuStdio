@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import hashlib
 import ipaddress
+import json
 import math
 import re
 import shutil
@@ -2497,6 +2498,13 @@ def build_merged_csv_rows(snapshots):
 
 
 
+def _safe_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 class ProjectConfig:
     def __init__(self):
         self.elf_path = ""
@@ -2640,6 +2648,28 @@ class LiveWatchDB:
             elif not columns:
                 self.cursor.execute(create_sql)
 
+        self.cursor.execute(
+            '''CREATE TABLE IF NOT EXISTS raw_recordings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                start_time REAL,
+                wall_start REAL,
+                sample_count INTEGER DEFAULT 0,
+                channel_count INTEGER DEFAULT 0,
+                target_hz REAL,
+                swd_khz INTEGER,
+                elf_path TEXT,
+                elf_sha256 TEXT,
+                complete INTEGER DEFAULT 0,
+                gap_samples INTEGER DEFAULT 0,
+                dropped_samples INTEGER DEFAULT 0,
+                file_size INTEGER DEFAULT 0,
+                recorded_at REAL,
+                metadata_json TEXT
+            )'''
+        )
         expected_index_columns = ["profile_id", "session_id", "variable", "time_ms"]
         existing_index_columns = [
             row[2]
@@ -2716,7 +2746,7 @@ class LiveWatchDB:
         if int(row[0]):
             raise ValueError("主配置不能删除")
         with self.conn:
-            for table in ("variables", "config_cache", "c_code_cache", "sample_history"):
+            for table in ("variables", "config_cache", "c_code_cache", "sample_history", "raw_recordings"):
                 self.conn.execute(f'DELETE FROM "{table}" WHERE profile_id=?', (profile_id,))
             self.conn.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
         if self.active_profile_id == profile_id:
@@ -2728,7 +2758,7 @@ class LiveWatchDB:
         if not self.cursor.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
             raise ValueError("配置不存在")
         with self.conn:
-            for table in ("variables", "config_cache", "c_code_cache", "sample_history"):
+            for table in ("variables", "config_cache", "c_code_cache", "sample_history", "raw_recordings"):
                 self.conn.execute(f'DELETE FROM "{table}" WHERE profile_id=?', (profile_id,))
         self._invalidate_vars_cache()
 
@@ -2813,6 +2843,88 @@ class LiveWatchDB:
             (self.active_profile_id, session_id, variable),
         )
         return self.cursor.fetchall()
+
+    def register_raw_recording(self, record):
+        """Insert or update the authoritative full-speed raw recording index."""
+        self.cursor.execute(
+            "INSERT INTO raw_recordings("
+            "profile_id, session_id, path, start_time, wall_start, sample_count, "
+            "channel_count, target_hz, swd_khz, elf_path, elf_sha256, complete, "
+            "gap_samples, dropped_samples, file_size, recorded_at, metadata_json"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(record.get("profile_id", self.active_profile_id)),
+                str(record.get("session_id", "")),
+                str(record.get("path", "")),
+                _safe_float(record.get("start_time")),
+                _safe_float(record.get("wall_start")),
+                int(record.get("sample_count", 0) or 0),
+                int(record.get("channel_count", 0) or 0),
+                _safe_float(record.get("target_hz")),
+                int(record.get("swd_khz", 0) or 0),
+                str(record.get("elf_path", "") or ""),
+                str(record.get("elf_sha256", "") or ""),
+                1 if record.get("complete") else 0,
+                int(record.get("gap_samples", 0) or 0),
+                int(record.get("dropped_samples", 0) or 0),
+                int(record.get("file_size", 0) or 0),
+                _safe_float(record.get("recorded_at", time.time())),
+                json.dumps(record.get("metadata", {}) or {}, ensure_ascii=False),
+            ),
+        )
+        self.conn.commit()
+
+    def list_raw_recordings(self, session_id=None):
+        """Keep distinct files even when several captures share a window session."""
+        sql = ("SELECT id, session_id, path, wall_start, sample_count, channel_count, "
+               "swd_khz, complete FROM raw_recordings WHERE profile_id=?")
+        args = [self.active_profile_id]
+        if session_id is not None:
+            sql += " AND session_id=?"
+            args.append(str(session_id))
+        result = self.cursor.execute(sql + " ORDER BY id DESC", args)
+        names = [col[0] for col in result.description]
+        return [dict(zip(names, row)) for row in result.fetchall()]
+
+    def get_raw_recording(self, session_id, profile_id=None):
+        target = self.active_profile_id if profile_id is None else int(profile_id)
+        row = self.cursor.execute(
+            "SELECT profile_id, session_id, path, start_time, wall_start, sample_count, "
+            "channel_count, target_hz, swd_khz, elf_path, elf_sha256, complete, "
+            "gap_samples, dropped_samples, file_size, recorded_at, metadata_json "
+            "FROM raw_recordings WHERE profile_id=? AND session_id=? "
+            "ORDER BY id DESC LIMIT 1",
+            (target, str(session_id or "")),
+        ).fetchone()
+        if row is None:
+            return None
+        keys = (
+            "profile_id", "session_id", "path", "start_time", "wall_start",
+            "sample_count", "channel_count", "target_hz", "swd_khz", "elf_path",
+            "elf_sha256", "complete", "gap_samples", "dropped_samples",
+            "file_size", "recorded_at", "metadata_json",
+        )
+        record = dict(zip(keys, row))
+        record["complete"] = bool(record["complete"])
+        return record
+
+    def get_raw_recording_path(self, session_id, profile_id=None):
+        record = self.get_raw_recording(session_id, profile_id)
+        if not record:
+            return ""
+        path = str(record.get("path", "") or "")
+        return path if path and os.path.isfile(path) else ""
+
+    def latest_raw_recording(self, profile_id=None):
+        target = self.active_profile_id if profile_id is None else int(profile_id)
+        row = self.cursor.execute(
+            "SELECT session_id FROM raw_recordings WHERE profile_id=? "
+            "ORDER BY id DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self.get_raw_recording(row[0], target)
 
     def clear_sample_history(self, profile_id=None, vacuum=True):
         """Delete stored waveform history for one profile without touching config."""

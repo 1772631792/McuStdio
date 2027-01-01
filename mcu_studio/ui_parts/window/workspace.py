@@ -414,6 +414,7 @@ class _WindowWorkspaceMixin:
             except Exception:
                 pass
         self.start_time = time.time()
+        self.history_session_id = str(time.time_ns())
         self.history_last_saved_ms = {}
         self.latest_values.clear()
         if hasattr(self, "_clear_plot_undo"):
@@ -454,13 +455,20 @@ class _WindowWorkspaceMixin:
                 self,
                 "清空历史采样数据",
                 "将删除当前配置档保存在数据库中的波形/采样历史，清空当前屏幕与内存中的采样数据，并压缩数据库文件。\n\n"
-                "配置档、变量绑定、滑条设置和调试后端连接都会保留；此操作不可撤销。\n\n确定继续吗？",
+                "全速录波文件会保留，可通过全速录波历史打开。配置档、变量绑定、滑条设置和调试后端连接都会保留；此操作不可撤销。\n\n确定继续吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return None
+        # Changing the time origin inside an open file would mix two timelines.
+        resume_recording = bool(getattr(self, "_active_raw_recording", None))
+        if resume_recording and not self.stop_sampling_thread():
+            self.sampling_restart_pending = True
+            return None
         self.clear_live_sample_cache()
+        if resume_recording:
+            self.restart_sampling_thread()
         if background:
             if getattr(self, "_history_clear_in_progress", False):
                 return None
@@ -593,9 +601,14 @@ class _WindowWorkspaceMixin:
         self._csv_export_busy = True
         if hasattr(self, "lbl_status_text"):
             self.lbl_status_text.setText("正在准备导出数据（后台）…")
+        raw_path = ""
+        try:
+            raw_path = self._raw_history_paths()
+        except Exception:
+            raw_path = ""
         worker = CsvExportPrepareWorker(
             self.db.path, self.db.active_profile_id, self.history_session_id,
-            memory_snapshots, self,
+            memory_snapshots, self, raw_path=raw_path,
         )
         self._csv_export_prepare_worker = worker
 

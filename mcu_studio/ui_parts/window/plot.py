@@ -183,53 +183,8 @@ def _plot_envelope(x_values, y_values, max_points=4000, fast=False):
     lengths = ends - starts + 1
     minimum = np.minimum.reduceat(y_values, starts)
     maximum = np.maximum.reduceat(y_values, starts)
-    if fast or count > 500_000:
-        # Fast path for dense series: dense columns keep their first/min/max/
-        # last values without locating exact extremum samples; the column is
-        # ~1-2px wide at screen resolution so the sub-pixel placement is
-        # visually identical.  Duplicate consecutive values are dropped.
-        groups = starts.size
-        x_first = x_values[starts]
-        x_last = x_values[ends]
-        centers = np.clip(
-            (bin_index[starts].astype(np.float64) + 0.5) * bin_width,
-            x_first, x_last,
-        )
-        x_arr = np.empty(groups * 4, dtype=np.float64)
-        y_arr = np.empty(groups * 4, dtype=np.float64)
-        x_arr[0::4] = x_first
-        x_arr[1::4] = centers
-        x_arr[2::4] = centers
-        x_arr[3::4] = x_last
-        first_y = y_values[starts]
-        last_y = y_values[ends]
-        falling = first_y > last_y
-        extreme_a = np.where(falling, maximum, minimum)
-        extreme_b = np.where(falling, minimum, maximum)
-        y_arr[0::4] = first_y
-        y_arr[1::4] = extreme_a
-        y_arr[2::4] = extreme_b
-        y_arr[3::4] = last_y
-        keep_a = extreme_a != first_y
-        previous = np.where(keep_a, extreme_a, first_y)
-        keep_b = extreme_b != previous
-        previous = np.where(keep_b, extreme_b, previous)
-        keep_last = last_y != previous
-        keep_mask = np.ones((groups, 4), dtype=bool)
-        keep_mask[:, 1] = keep_a
-        keep_mask[:, 2] = keep_b
-        keep_mask[:, 3] = keep_last
-        keep_flat = keep_mask.ravel()
-        x_arr = x_arr[keep_flat]
-        y_arr = y_arr[keep_flat]
-        point_column = np.repeat(np.arange(groups, dtype=np.int64), keep_mask.sum(axis=1))
-        per_column = keep_mask.sum(axis=1)
-        column_last = np.cumsum(per_column) - 1
-        column_first = column_last - per_column + 1
-        return (
-            x_arr, y_arr, point_column, column_first, column_last,
-            bin_index[starts], minimum, maximum, float(bin_width),
-        )
+    # Always retain the actual extremum indices. Guessing order from the
+    # endpoints and using a shared bin centre creates artificial verticals.
     positions = np.arange(count, dtype=np.int64)
     min_index = np.minimum.reduceat(
         np.where(y_values == np.repeat(minimum, lengths), positions, count), starts
@@ -250,6 +205,39 @@ def _plot_envelope(x_values, y_values, max_points=4000, fast=False):
         x_values[indices], y_values[indices], point_column, column_first,
         column_last, bin_index[starts], minimum, maximum, float(bin_width),
     )
+
+
+def _render_segments(x, y, budget, px_per_y):
+    """Never join two captures across a missing/invalid sample."""
+    if y is None or not len(y):
+        return None
+    valid = np.isfinite(y) & np.isfinite(x)
+    if valid.all():
+        spans = [(0, len(y))]
+    else:
+        edges = np.flatnonzero(np.diff(valid, prepend=False, append=False))
+        spans = zip(edges[::2], edges[1::2])
+    xs, ys, bands = [], [], []
+    low, high = np.inf, -np.inf
+    for start, end in spans:
+        env = _plot_envelope(x[start:end], y[start:end],
+                             max(8, budget * (end - start) // len(y)))
+        if env is None:
+            continue
+        low = min(low, float(np.min(env[1])))
+        high = max(high, float(np.max(env[1])))
+        lx, ly, regions = _jitter_band_series(env, px_per_y)
+        if xs:
+            xs.append([np.nan])
+            ys.append([np.nan])
+        xs.append(lx)
+        ys.append(ly)
+        bands.extend(regions)
+    if not xs:
+        return None
+    if len(xs) == 1:
+        return xs[0], ys[0], bands, low, high
+    return np.concatenate(xs), np.concatenate(ys), bands, low, high
 
 
 def _jitter_band_series(envelope, px_per_y, min_run=3, trend_radius=3):
@@ -963,6 +951,9 @@ class _WindowPlotMixin:
             self.btn_freeze.setText("继续")
         else:
             self.btn_freeze.setText("暂停")
+            for index in range(3):
+                self._plot_view_state(index).update(follow=True, end=None)
+            self._plot_follow_clocks = [None] * 3
             if self.measurement_mode:
                 self.measurement_mode = False
                 self.btn_measure.setChecked(False)
@@ -2124,12 +2115,13 @@ class _WindowPlotMixin:
                 mem_part = self._plot_data_view(t_data, v_data, start_idx, end_idx)
         if history_part is not None and mem_part is not None and mem_part[0] is not None:
             mem_x, mem_y = mem_part
-            if len(mem_x) > 120_000:
+            if len(mem_x) > 120_000 and np.isfinite(mem_y).all():
                 reduced = _plot_envelope(mem_x, mem_y, 4096, fast=True)
                 if reduced is not None:
                     mem_x, mem_y = reduced[0], reduced[1]
-            return (np.concatenate((history_part[0], mem_x)),
-                    np.concatenate((history_part[1], mem_y)))
+            cutoff = np.searchsorted(history_part[0], mem_x[0], side="left")
+            return (np.concatenate((history_part[0][:cutoff], mem_x)),
+                    np.concatenate((history_part[1][:cutoff], mem_y)))
         if history_part is not None:
             return history_part
         if mem_part is not None and mem_part[0] is not None:
@@ -2176,9 +2168,14 @@ class _WindowPlotMixin:
             return
         counter = int(getattr(self, "_plot_history_request_counter", 0)) + 1
         self._plot_history_request_counter = counter
+        raw_path = ""
+        try:
+            raw_path = self._raw_history_paths()
+        except Exception:
+            raw_path = ""
         worker = HistoryQueryWorker(
             self.db.path, self.db.active_profile_id, getattr(self, "history_session_id", ""),
-            query_paths, q_start, q_end, 4096, counter,
+            query_paths, q_start, q_end, 4096, counter, raw_path=raw_path,
         )
         try:
             worker.setParent(self)
@@ -2715,25 +2712,18 @@ class _WindowPlotMixin:
                         if n_hi > n_lo:
                             y_work = (y_work - n_lo) / (n_hi - n_lo)
                         else:
-                            y_work = np.full(y_work.size, 0.5, dtype=float)
-                    envelope = (_plot_envelope(
-                        x_view, y_work, max_points, fast=(len(curves) > 4)
-                    ) if y_work is not None else None)
-                    if envelope is None:
+                            y_work = np.where(np.isfinite(y_work), 0.5, np.nan)
+                    series = _render_segments(x_view, y_work, max_points, px_per_y)
+                    if series is None:
                         curve = curves_map.get(path)
                         if curve is not None:
                             curve.setData([], [])
                         self._update_plot_band(i, pw, path, [], band_items)
                         curved_paths.add(path)
                         continue
-                    y_arr = envelope[1]
-                    if y_arr.size:
-                        y_lo = float(np.min(y_arr))
-                        y_hi = float(np.max(y_arr))
-                        if np.isfinite(y_lo) and np.isfinite(y_hi):
-                            if y_lo < visible_y_min: visible_y_min = y_lo
-                            if y_hi > visible_y_max: visible_y_max = y_hi
-                    line_x, line_y, bands = _jitter_band_series(envelope, px_per_y)
+                    line_x, line_y, bands, y_lo, y_hi = series
+                    visible_y_min = min(visible_y_min, y_lo)
+                    visible_y_max = max(visible_y_max, y_hi)
                     if path not in curves_map:
                         curves_map[path] = _create_plot_curve(
                             pw, self._curve_pen(path), name=path
@@ -3169,6 +3159,7 @@ class _WindowPlotMixin:
         clear_action.setEnabled(any(self.measurement_points))
         menu.addSeparator()
         export_action = menu.addAction("导出采样 CSV…")
+        replay_action = menu.addAction("全速录波历史…")
         clear_history_action = menu.addAction("清空历史采样数据…")
         chosen = menu.exec(pw.mapToGlobal(pos))
         if chosen is None:
@@ -3210,6 +3201,10 @@ class _WindowPlotMixin:
             self.clear_measurements()
         elif chosen == export_action:
             self.export_variable_csv()
+        elif chosen == replay_action:
+            from ..recording_browser import RecordingBrowser
+            browser = RecordingBrowser(self)
+            browser.show()
         elif chosen == clear_history_action:
             self.clear_saved_history(background=True)
 

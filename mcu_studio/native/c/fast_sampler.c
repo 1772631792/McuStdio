@@ -606,7 +606,7 @@ int main(void)
             int read_ok = 1;
             for (i = 0; i < block_count; ++i) {
                 int result = g_jlink.read_mem(blocks[i].start, blocks[i].size, blocks[i].buffer);
-                if (result != 0 && result != (int)blocks[i].size) {
+                if (result != (int)blocks[i].size) {
                     fprintf(stderr, "fast_sampler: J-Link ReadMem error %d at 0x%08X\n",
                             result, blocks[i].start);
                     read_ok = 0;
@@ -698,7 +698,7 @@ int main(void)
                     request = &active_requests[table_cursor % table_request_count];
                     read_result = g_jlink.read_mem(request->address, request->size,
                                                   table_scratch + result_count * TABLE_DATA_MAX);
-                    if (read_result != 0 && read_result != (int)request->size) {
+                    if (read_result != (int)request->size) {
                         result_count = 0;
                         break;
                     }
@@ -737,7 +737,7 @@ int main(void)
                         }
                         read_result = g_jlink.read_mem(request->address, request->size,
                                                       table_scratch + forced * TABLE_DATA_MAX);
-                        if (read_result != 0 && read_result != (int)request->size) {
+                        if (read_result != (int)request->size) {
                             forced = 0;
                             break;
                         }

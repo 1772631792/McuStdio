@@ -16,6 +16,7 @@ import heapq
 import json
 import pickle
 import struct
+import numpy as np
 import shutil
 import sys
 import threading
@@ -25,6 +26,7 @@ from collections import OrderedDict, deque
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from . import runtime_objects as runtime_objects
+from .history_recording import RawHistoryReader, read_sidecar, write_sidecar
 from .core import (
     ElfDatabase,
     build_openocd_bulk_read_command,
@@ -154,6 +156,130 @@ def build_contiguous_read_blocks(channels, max_bytes=512, max_gap=0, allowed_ran
                 continue
         blocks.append([start, end, [channel]])
     return [(start, end - start, members) for start, end, members in blocks]
+
+
+# Measured JLINKARM_ReadMem (ReadMemEx access=4) cost tables for J-Link V9 on
+# PY32F002A (ms).  Single transaction fixed cost is USB/DLL bound (~0.21 ms);
+# per-byte cost shrinks with SWD clock.  Tables are calibrated per speed tier
+# from tools/benchmark_swd_speed.py; unknown speeds scale the data term.
+JLINK_READ_COST_MODEL = (
+    (1, 0.237), (4, 0.237), (8, 0.254), (16, 0.297), (32, 0.385),
+    (64, 0.541), (128, 0.861), (256, 1.422), (512, 2.620), (1024, 5.015),
+)
+JLINK_READ_COST_MODELS_BY_SPEED = {
+    4000: JLINK_READ_COST_MODEL,
+    6000: (
+        (1, 0.224), (4, 0.224), (16, 0.259), (32, 0.350), (64, 0.491),
+        (104, 0.640), (256, 1.266), (512, 2.30), (1024, 4.40),
+    ),
+    8000: (
+        (1, 0.233), (4, 0.233), (16, 0.266), (32, 0.368), (64, 0.496),
+        (104, 0.627), (256, 1.304), (512, 2.32), (1024, 4.44),
+    ),
+    15000: (
+        (1, 0.208), (4, 0.208), (16, 0.246), (32, 0.291), (64, 0.384),
+        (104, 0.499), (256, 0.995), (512, 1.85), (1024, 3.55),
+    ),
+}
+JLINK_MAX_PLAN_BLOCK_BYTES = 1024
+
+
+def jlink_read_cost_model(speed_khz=None):
+    """Return measured/interpolated ReadMem cost table for the active speed."""
+    try:
+        speed = int(speed_khz or 0)
+    except (TypeError, ValueError):
+        speed = 0
+    if speed <= 0:
+        speed = 4000
+    if speed in JLINK_READ_COST_MODELS_BY_SPEED:
+        return JLINK_READ_COST_MODELS_BY_SPEED[speed]
+    # Unknown speed: keep fixed transaction cost, scale per-byte term from 4MHz.
+    base = JLINK_READ_COST_MODEL
+    fixed = base[0][1]
+    scale = 4000.0 / max(1000.0, float(speed))
+    return tuple(
+        (size, fixed + (cost - fixed) * scale) for size, cost in base
+    )
+
+
+def estimate_jlink_read_ms(size, cost_table=None):
+    """Interpolated single JLINKARM_ReadMem cost for a block size in bytes."""
+    size = max(1, int(size))
+    table = cost_table or JLINK_READ_COST_MODEL
+    if size <= table[0][0]:
+        return table[0][1]
+    for (size_a, cost_a), (size_b, cost_b) in zip(table, table[1:]):
+        if size <= size_b:
+            ratio = (size - size_a) / float(size_b - size_a)
+            return cost_a + (cost_b - cost_a) * ratio
+    return table[-1][1]
+
+
+def build_cost_optimized_read_blocks(
+    channels, allowed_ranges=None, max_bytes=JLINK_MAX_PLAN_BLOCK_BYTES,
+    cost_table=None,
+):
+    """Pick the read-block partition with the lowest estimated ReadMem cost.
+
+    Dynamic programming over sorted channels using the measured size/cost
+    table above.  A block is only allowed to bridge a gap when the whole
+    4-byte-aligned span stays inside the ELF's readable ranges, so unknown or
+    peripheral addresses are never touched.  When no readable ranges are
+    known, only physically contiguous channels are merged.
+    """
+    items = sorted(
+        ((int(channel["addr"]), int(channel["width"]), channel) for channel in channels),
+        key=lambda item: (item[0], item[1]),
+    )
+    if not items:
+        return []
+    if not allowed_ranges:
+        return build_contiguous_read_blocks(channels, max_bytes=max_bytes, max_gap=0)
+    n = len(items)
+    aligned_start = [addr & ~0x3 for addr, _width, _ch in items]
+    aligned_end = [(addr + width + 3) & ~0x3 for addr, width, _ch in items]
+    cost_cache = {}
+    table = cost_table or JLINK_READ_COST_MODEL
+
+    def cost(span):
+        value = cost_cache.get(span)
+        if value is None:
+            value = estimate_jlink_read_ms(span, table)
+            cost_cache[span] = value
+        return value
+
+    inf = float("inf")
+    best = [inf] * (n + 1)
+    previous = [0] * (n + 1)
+    best[0] = 0.0
+    for i in range(1, n + 1):
+        lo = aligned_start[i - 1]
+        hi = aligned_end[i - 1]
+        for j in range(i - 1, -1, -1):
+            lo = min(lo, aligned_start[j])
+            hi = max(hi, aligned_end[j])
+            span = hi - lo
+            if span > int(max_bytes):
+                break
+            if not _range_contains(allowed_ranges, lo, hi):
+                continue
+            candidate = best[j] + cost(span)
+            if candidate < best[i]:
+                best[i] = candidate
+                previous[i] = j
+    blocks = []
+    index = n
+    while index > 0:
+        j = previous[index]
+        group = items[j:index]
+        lo = min(aligned_start[j:index])
+        hi = max(aligned_end[j:index])
+        members = [channel for _addr, _width, channel in group]
+        blocks.append((lo, hi - lo, members))
+        index = j
+    blocks.reverse()
+    return blocks
 
 
 def read_jlink_raw_blocks(jlink, read_blocks):
@@ -1572,13 +1698,18 @@ class HistoryClearWorker(QThread):
         self.finished_signal.emit(int(removed), str(error))
 
 
+def _raw_snapshots(paths):
+    return [RawHistoryReader(path) for path in paths
+            if path and os.path.isfile(path) and os.path.getsize(path) >= 64]
+
+
 class HistoryQueryWorker(QThread):
     """Read a historical time range from SQLite and reduce it off the GUI thread."""
 
     result_ready = pyqtSignal(int, object, str)
 
     def __init__(self, db_path, profile_id, session_id, variables, start_ms, end_ms,
-                 max_points=4096, request_id=0):
+                 max_points=4096, request_id=0, raw_path=""):
         super().__init__()
         self.db_path = db_path
         self.profile_id = int(profile_id)
@@ -1588,15 +1719,30 @@ class HistoryQueryWorker(QThread):
         self.end_ms = float(end_ms)
         self.max_points = int(max_points)
         self.request_id = int(request_id)
+        self.raw_paths = list(raw_path) if isinstance(raw_path, (list, tuple)) else [raw_path]
 
     def run(self):
         data = {}
         error = ""
         connection = None
         try:
-            connection = sqlite3.connect(self.db_path, timeout=2.0)
-            cursor = connection.cursor()
+            readers = _raw_snapshots(self.raw_paths)
             for path in self.variables:
+                envelope = []
+                for reader in readers:
+                    segment = reader.envelope_variable(path, self.start_ms, self.end_ms, self.max_points)
+                    if not segment:
+                        continue
+                    if envelope:
+                        envelope.append(((envelope[-1][0] + segment[0][0]) / 2, np.nan))
+                    envelope.extend(segment)
+                if envelope:
+                    data[path] = tuple(np.asarray(column, dtype=np.float64)
+                                       for column in zip(*envelope))
+                    continue
+                if connection is None:
+                    connection = sqlite3.connect(self.db_path, timeout=2.0)
+                    cursor = connection.cursor()
                 rows = cursor.execute(
                     "SELECT time_ms, value FROM sample_history "
                     "WHERE profile_id=? AND session_id=? AND variable=? "
@@ -1627,12 +1773,14 @@ class CsvExportPrepareWorker(QThread):
 
     ready_signal = pyqtSignal(object, str, str)
 
-    def __init__(self, database_path, profile_id, session_id, memory_snapshots, parent=None):
+    def __init__(self, database_path, profile_id, session_id, memory_snapshots, parent=None,
+                 raw_path=""):
         super().__init__(parent)
         self.database_path = str(database_path)
         self.profile_id = int(profile_id)
         self.session_id = str(session_id or "")
         self.memory_snapshots = list(memory_snapshots or [])
+        self.raw_paths = list(raw_path) if isinstance(raw_path, (list, tuple)) else [raw_path]
 
     @staticmethod
     def _friendly_db_error(error):
@@ -1656,14 +1804,20 @@ class CsvExportPrepareWorker(QThread):
         connection = None
         db_warning = ""
         try:
-            try:
-                connection = sqlite3.connect(self.database_path, timeout=10.0)
-                cursor = connection.cursor()
-            except sqlite3.Error as exc:
-                db_warning = self._friendly_db_error(exc)
-                cursor = None
+            readers = _raw_snapshots(self.raw_paths)
+            cursor = None
             prepared = []
             for channel, path, memory_rows in self.memory_snapshots:
+                raw_rows = [row for reader in readers for row in reader.iter_variable(path)]
+                if raw_rows:
+                    prepared.append((channel, path, raw_rows))
+                    continue
+                if connection is None:
+                    try:
+                        connection = sqlite3.connect(self.database_path, timeout=10.0)
+                        cursor = connection.cursor()
+                    except sqlite3.Error as exc:
+                        db_warning = self._friendly_db_error(exc)
                 def fetch_rows(session_value):
                     cursor.execute(
                         "SELECT time_ms, value FROM sample_history "
@@ -1921,7 +2075,7 @@ class HighSpeedSamplingWorker(QThread):
     pacing_signal = pyqtSignal(float, float)
 
     def __init__(self, config, active_channels, sample_delay, jlink_instance=None, elf_db=None,
-                 jlink_lock=None, openocd_arbiter=None, jlink_session=None):
+                 jlink_lock=None, openocd_arbiter=None, jlink_session=None, record_path=None):
         super().__init__()
         self.config = config
         self.channels = active_channels
@@ -1931,6 +2085,8 @@ class HighSpeedSamplingWorker(QThread):
         self.elf_db = elf_db
         self.openocd_arbiter = openocd_arbiter
         self.jlink_session = jlink_session
+        self.record_path = str(record_path or "")
+        self.record_paths = [self.record_path] if self.record_path else []
         self.running = True
         self.is_link_alive = False
         self.active_socket = None
@@ -1978,21 +2134,62 @@ class HighSpeedSamplingWorker(QThread):
         self._consecutive_read_errors = 0
         self._last_warning_text = ""
         self._last_warning_at = 0.0
+        self._integrity_lock = threading.Lock()
+        self.integrity_stats = {
+            "hardware_read_count": 0,
+            "successful_sample_count": 0,
+            "rust_produced_count": 0,
+            "rust_sent_count": 0,
+            "python_received_count": 0,
+            "ui_displayed_count": 0,
+            "recorded_count": 0,
+            "queue_overflow_count": 0,
+            "queue_overflow_samples": 0,
+            "pending_overflow_dropped": 0,
+            "dropped_sample_count": 0,
+            "sequence_gap_count": 0,
+            "duplicate_sample_count": 0,
+            "read_errors": 0,
+        }
+        self._last_sequence_next = None
+        self._last_integrity_warning_at = 0.0
 
     def _emit_or_buffer(self, batch):
         if not self.running or not batch:
             return
+        overflow = 0
+        payload = None
         with self._batch_lock:
             self._pending_batch.extend(batch)
             if self._batch_in_flight:
                 overflow = len(self._pending_batch) - self._max_pending_packets
                 if overflow > 0:
                     del self._pending_batch[:overflow]
-                return
-            self._batch_in_flight = True
-            payload = self._pending_batch
-            self._pending_batch = []
-        self.data_received.emit(payload)
+                    self.integrity_stats["pending_overflow_dropped"] += overflow
+                    self.integrity_stats["dropped_sample_count"] += overflow
+                payload = None
+            else:
+                self._batch_in_flight = True
+                payload = self._pending_batch
+                self._pending_batch = []
+                self.integrity_stats["ui_displayed_count"] += len(payload)
+        if overflow > 0:
+            self._warn_integrity(
+                f"采样接收缓冲溢出：已显式丢弃最旧 {overflow} 个样本（GUI 处理过慢，累计丢弃 {self.integrity_stats['pending_overflow_dropped']}）"
+            )
+        if payload is not None:
+            self.data_received.emit(payload)
+
+    def integrity_snapshot(self):
+        with self._integrity_lock:
+            return dict(self.integrity_stats)
+
+    def _warn_integrity(self, message):
+        now = time.monotonic()
+        if now - self._last_integrity_warning_at < 1.0:
+            return
+        self._last_integrity_warning_at = now
+        self.warning_signal.emit(message)
 
     def ack_batch(self):
         """Release the in-flight batch after the GUI thread consumed it."""
@@ -2314,6 +2511,59 @@ class HighSpeedSamplingWorker(QThread):
             self._consecutive_successes = 0
             self._last_backoff_at = now_mono
 
+    def _record_native_integrity(self, sample_count, start_seq, produced_total,
+                                 dropped_samples, overflow_frames, read_errors):
+        gap_warning = ""
+        with self._integrity_lock:
+            stats = self.integrity_stats
+            stats["python_received_count"] += int(sample_count)
+            stats["successful_sample_count"] += int(sample_count)
+            if read_errors is not None:
+                stats["read_errors"] = max(stats["read_errors"], int(read_errors))
+            if produced_total is not None:
+                stats["rust_produced_count"] = max(
+                    stats["rust_produced_count"], int(produced_total)
+                )
+                stats["hardware_read_count"] = stats["rust_produced_count"]
+            if dropped_samples is not None:
+                stats["queue_overflow_samples"] = max(
+                    stats["queue_overflow_samples"], int(dropped_samples)
+                )
+            if overflow_frames is not None:
+                stats["queue_overflow_count"] = max(
+                    stats["queue_overflow_count"], int(overflow_frames)
+                )
+            if dropped_samples is not None and produced_total is not None:
+                stats["rust_sent_count"] = max(
+                    stats["rust_sent_count"], int(produced_total) - int(dropped_samples)
+                )
+            if start_seq is not None:
+                start_seq = int(start_seq)
+                sample_count = int(sample_count)
+                expected = self._last_sequence_next
+                if expected is None:
+                    self._last_sequence_next = start_seq + sample_count
+                elif start_seq > expected:
+                    gap = start_seq - expected
+                    stats["sequence_gap_count"] += 1
+                    stats["dropped_sample_count"] += gap
+                    gap_warning = (
+                        f"采样序列缺口：缺失 {gap} 个样本"
+                        f"（队列溢出累计 {stats['queue_overflow_count']} 帧，"
+                        f"缺口累计 {stats['dropped_sample_count']}）"
+                    )
+                    self._last_sequence_next = start_seq + sample_count
+                elif start_seq < expected:
+                    duplicates = min(expected - start_seq, sample_count)
+                    if duplicates > 0:
+                        stats["duplicate_sample_count"] += duplicates
+                    if start_seq + sample_count > expected:
+                        self._last_sequence_next = start_seq + sample_count
+                else:
+                    self._last_sequence_next = expected + sample_count
+        if gap_warning:
+            self._warn_integrity(gap_warning)
+
     def _report_warning(self, message):
         if not self.running or not message:
             return
@@ -2595,11 +2845,14 @@ class HighSpeedSamplingWorker(QThread):
             {"ch_idx": ch["ch_idx"], "addr": ch["addr"], "width": ch["width"]}
             for ch in channels
         ]
-        blocks = build_contiguous_read_blocks(
+        try:
+            speed_khz = int(jlink_connect_speed_khz(self.config))
+        except Exception:
+            speed_khz = 4000
+        blocks = build_cost_optimized_read_blocks(
             plan_channels,
-            max_bytes=1024,
-            max_gap=128 if self._readable_ranges else 0,
             allowed_ranges=self._readable_ranges,
+            cost_table=jlink_read_cost_model(speed_khz),
         )
         by_idx = {int(ch["ch_idx"]): ch for ch in channels}
         formats = {
@@ -2733,6 +2986,7 @@ class HighSpeedSamplingWorker(QThread):
         session = self.jlink_session
         if session is None:
             started_any = False
+            consecutive_failures = 0
             while self.running:
                 status = self._run_jlink_sampler_child(link, parsed_channels, None, None)
                 if getattr(self, "_last_child_started", False):
@@ -2745,7 +2999,14 @@ class HighSpeedSamplingWorker(QThread):
                             pass
                     continue
                 if status == "failed":
+                    consecutive_failures += 1
+                    if consecutive_failures <= 2 and self.running:
+                        # Transient probe release race after a previous child
+                        # was stopped: give the J-Link DLL a short retry window.
+                        time.sleep(0.15)
+                        continue
                     return False
+                consecutive_failures = 0
                 if status == "lost":
                     return True
                 if status == "stopped":
@@ -2755,6 +3016,7 @@ class HighSpeedSamplingWorker(QThread):
         self.session_generation = generation
         started_any = False
         try:
+            consecutive_failures = 0
             while self.running:
                 if session.pause_requested(self, generation):
                     session.notify_child_paused(self, generation)
@@ -2791,7 +3053,12 @@ class HighSpeedSamplingWorker(QThread):
                         session.resume_event.set()
                     continue
                 if status == "failed":
+                    consecutive_failures += 1
+                    if consecutive_failures <= 2 and self.running:
+                        time.sleep(0.15)
+                        continue
                     return False
+                consecutive_failures = 0
                 if status == "lost":
                     return True
                 if status == "stopped":
@@ -2799,6 +3066,25 @@ class HighSpeedSamplingWorker(QThread):
             return started_any
         finally:
             session.unregister_sampling_worker(self)
+
+    def _next_record_path(self):
+        # Resuming after a parent-side probe operation spawns another process.
+        # Never let File::create truncate the preceding segment.
+        current = self.record_paths[-1]
+        if not os.path.exists(current):
+            return current
+        base, ext = os.path.splitext(self.record_path)
+        number = len(self.record_paths)
+        path = f"{base}-part{number + 1}{ext}"
+        while os.path.exists(path):
+            number += 1
+            path = f"{base}-part{number + 1}{ext}"
+        metadata = read_sidecar(self.record_path)
+        metadata["recording_id"] = os.path.basename(path)
+        metadata["created_at"] = time.time()
+        write_sidecar(path, metadata)
+        self.record_paths.append(path)
+        return path
 
     def _run_jlink_sampler_child(self, link, parsed_channels, session=None, generation=None):
         """Run one sampler child process instance and report why it ended."""
@@ -2808,11 +3094,11 @@ class HighSpeedSamplingWorker(QThread):
             {"ch_idx": ch["ch_idx"], "addr": ch["addr"], "width": ch["width"]}
             for ch in parsed_channels
         ]
-        blocks = build_contiguous_read_blocks(
+        speed_khz = int(jlink_connect_speed_khz(self.config))
+        blocks = build_cost_optimized_read_blocks(
             plan_channels,
-            max_bytes=1024,
-            max_gap=128 if self._readable_ranges else 0,
             allowed_ranges=self._readable_ranges,
+            cost_table=jlink_read_cost_model(speed_khz),
         )
         by_idx = {ch["ch_idx"]: ch for ch in parsed_channels}
         channel_specs = []
@@ -2877,7 +3163,6 @@ class HighSpeedSamplingWorker(QThread):
                 os.close(fd)
                 remote_link = _RemoteChildLink(control_in_path, control_out_path)
                 self._last_remote_child_link = remote_link
-            speed_khz = int(jlink_connect_speed_khz(self.config))
             device = str(
                 getattr(self.config, "jlink_connect_device", "")
                 or getattr(self.config, "jlink_device", "")
@@ -2896,6 +3181,9 @@ class HighSpeedSamplingWorker(QThread):
                 if control_in_path:
                     config_lines.append(f"control_path={control_in_path}")
                     config_lines.append(f"control_out_path={control_out_path}")
+                if (self.record_path
+                        and "fast_sampler_rs" in os.path.basename(native_exe or "")):
+                    config_lines.append(f"record_path={self._next_record_path()}")
                 for spec in channel_specs:
                     config_lines.append(
                         "ch={ch_idx},{addr},{width},{is_float},{is_signed},{bit_size},{bit_shift}".format(
@@ -3072,15 +3360,35 @@ class HighSpeedSamplingWorker(QThread):
                 if raw is None:
                     break
                 last_frame_time = time.perf_counter()
+                sequence_start = None
+                sequence_produced = None
+                sequence_dropped = None
+                sequence_overflow_frames = None
+                sequence_read_errors = None
                 if native_mode:
-                    if len(raw) < 20:
+                    if len(raw) < 4:
                         raise RuntimeError("native fast sampler frame too short")
-                    magic, rate_value, sample_count, frame_channels = struct.unpack_from(
-                        "<IdII", raw, 0
-                    )
-                    if magic != 0x46534D50 or frame_channels != channel_count:
+                    magic, = struct.unpack_from("<I", raw, 0)
+                    if magic == 0x324D5346:  # FSM2: sequence + integrity counters
+                        if len(raw) < 60:
+                            raise RuntimeError("native fast sampler frame too short")
+                        (magic, rate_value, sample_count, frame_channels,
+                         sequence_start, sequence_produced, sequence_dropped,
+                         sequence_overflow_frames, sequence_read_errors) = struct.unpack_from(
+                            "<IdIIQQQQQ", raw, 0
+                        )
+                        if frame_channels != channel_count:
+                            raise RuntimeError("native fast sampler frame header mismatch")
+                        offset = 60
+                    elif magic == 0x46534D50:  # legacy FSMP frame
+                        magic, rate_value, sample_count, frame_channels = struct.unpack_from(
+                            "<IdII", raw, 0
+                        )
+                        if frame_channels != channel_count:
+                            raise RuntimeError("native fast sampler frame header mismatch")
+                        offset = 20
+                    else:
                         raise RuntimeError("native fast sampler frame header mismatch")
-                    offset = 20
                     batch = []
                     for _sample in range(sample_count):
                         stamp, = struct.unpack_from("<d", raw, offset)
@@ -3100,8 +3408,15 @@ class HighSpeedSamplingWorker(QThread):
                         table_payload.append((table_id, raw[offset:offset + data_length]))
                         offset += data_length
                     measured_rate = float(rate_value) if rate_value > 0 else None
+                    self._record_native_integrity(
+                        sample_count, sequence_start, sequence_produced,
+                        sequence_dropped, sequence_overflow_frames, sequence_read_errors,
+                    )
                 else:
                     batch, measured_rate, table_payload = pickle.loads(raw)
+                    with self._integrity_lock:
+                        self.integrity_stats["python_received_count"] += len(batch)
+                        self.integrity_stats["successful_sample_count"] = self.integrity_stats["python_received_count"]
                 started = True
                 if table_payload:
                     table_results = {}
@@ -3200,6 +3515,11 @@ class HighSpeedSamplingWorker(QThread):
                     pass
                 if process.poll() is None:
                     try:
+                        process.wait(timeout=1.5)
+                    except Exception:
+                        pass
+                if process.poll() is None:
+                    try:
                         process.kill()
                     except Exception:
                         pass
@@ -3259,8 +3579,10 @@ class HighSpeedSamplingWorker(QThread):
                     with self.jlink_lock:
                         for block_start, block_size, buffer, _decoders in specs:
                             result = reader(int(block_start), int(block_size), buffer)
-                            if isinstance(result, int) and result not in (0, int(block_size)):
-                                raise RuntimeError(f"J-Link ReadMem 返回错误 {result}")
+                            if isinstance(result, int) and result != int(block_size):
+                                raise RuntimeError(
+                                    f"J-Link ReadMem 短读/失败：期望 {int(block_size)} 字节，返回 {result}"
+                                )
                     packet = {}
                     for block_start, block_size, buffer, decoders in specs:
                         for (ch_idx, offset, width, unpacker, kind,
@@ -3882,11 +4204,14 @@ class HighSpeedSamplingWorker(QThread):
             except Exception:
                 pass
 
-    def stop(self, wait_ms=250):
+    def request_stop(self):
         self.running = False
         with self._batch_lock:
-            self._pending_batch = []
-        self.terminate_sampler_child()
+            if self._pending_batch:
+                dropped = len(self._pending_batch)
+                self.integrity_stats["pending_overflow_dropped"] += dropped
+                self.integrity_stats["dropped_sample_count"] += dropped
+                self._pending_batch = []
         sock = self.active_socket
         if sock:
             try:
@@ -3898,4 +4223,15 @@ class HighSpeedSamplingWorker(QThread):
             except Exception:
                 pass
             self.active_socket = None
-        return self.wait(max(0, int(wait_ms)))
+
+    def stop(self, wait_ms=250):
+        self.request_stop()
+        wait_ms = max(0, int(wait_ms))
+        if getattr(self, "record_path", "") and wait_ms < 2000:
+            wait_ms = 2000
+        stopped = self.wait(wait_ms)
+        if not stopped:
+            # Last resort after the graceful window: force termination.
+            self.terminate_sampler_child()
+            stopped = self.wait(300)
+        return stopped

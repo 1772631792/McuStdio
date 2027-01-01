@@ -130,6 +130,22 @@ class _WindowCloseMixin:
             f"flash={self.flash_sequence_active} retries={self._close_retry_count}"
         )
         if not graceful:
+            # Let Rust finish the last batch and footer before the forced-exit
+            # path. Poll instead of blocking Qt on a slow or unplugged probe.
+            worker = getattr(self, "worker", None)
+            if getattr(worker, "record_path", ""):
+                deadline = getattr(self, "_record_close_deadline", None)
+                if deadline is None:
+                    self.backend_suspended = True
+                    deadline = self._record_close_deadline = time.monotonic() + 2.0
+                    worker.request_stop()
+                if worker.isRunning() and time.monotonic() < deadline:
+                    event.ignore()
+                    QTimer.singleShot(40, self.close)
+                    return
+                if not worker.isRunning():
+                    self._finalize_raw_recording(worker)
+                    self.worker = None
             # Title-bar X, Alt+F4, taskbar close, or any internal close that is
             # not the explicit "return to configuration" action: leave now.
             self._close_destination = "exit"

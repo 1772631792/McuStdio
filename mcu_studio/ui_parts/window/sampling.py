@@ -1,5 +1,15 @@
 """Sampling threads, waveform history and the throttled watch-table refresh."""
 
+import hashlib
+import uuid
+import os
+
+from mcu_studio.history_recording import (
+    RawHistoryReader,
+    create_session_metadata,
+    write_sidecar,
+)
+
 from ..common import (
     HighSpeedSamplingWorker,
     LowSpeedReadWorker,
@@ -25,7 +35,7 @@ from ..sliders import (
 
 
 # Recent full-rate samples keep a bounded memory budget (time + value are
-# float64 each).  Older data stays available at the 200 Hz SQLite history.
+# float64 each). Use full-rate files for older samples, SQLite as fallback.
 SAMPLE_MEMORY_BUDGET_BYTES = 32 * 1024 * 1024
 
 
@@ -73,6 +83,11 @@ class _WindowSamplingMixin:
         del locker
         if history_rows and not getattr(self, "_history_clear_in_progress", False):
             self.history_writer.submit(history_rows)
+            worker = getattr(self, "worker", None)
+            if worker is not None and hasattr(worker, "integrity_stats"):
+                worker.integrity_stats["sqlite_submitted_values"] = (
+                    worker.integrity_stats.get("sqlite_submitted_values", 0) + len(history_rows)
+                )
 
     def _handle_sampling_batch(self, worker, batch):
         if worker is not self.worker:
@@ -85,6 +100,172 @@ class _WindowSamplingMixin:
     def _history_write_failed(self, error):
         self.lbl_status_text.setToolTip(f"采样历史写入失败：{error}")
         
+    def _raw_history_paths(self):
+        """Return this window's segments in time order, including the open file."""
+        rows = self.db.list_raw_recordings(self.history_session_id)
+        paths = [row["path"] for row in reversed(rows) if os.path.isfile(row["path"])]
+        active = getattr(self, "_active_raw_recording", None)
+        if active and active["metadata"]["profile_id"] == self.db.active_profile_id:
+            for path in getattr(self.worker, "record_paths", [active["path"]]):
+                if os.path.isfile(path) and path not in paths:
+                    paths.append(path)
+        return paths
+
+    def _begin_raw_recording(self, active_channels, target_hz):
+        """Create sidecar metadata and choose a full-speed raw recording path."""
+        self._active_raw_recording = None
+        self._invalidate_plot_history()
+        try:
+            if str(getattr(self.config, "backend_mode", "")).upper() != "JLINK":
+                return ""
+            native_path_fn = getattr(HighSpeedSamplingWorker, "_native_fast_sampler_path", None)
+            native_exe = native_path_fn() if callable(native_path_fn) else ""
+            if not native_exe or "fast_sampler_rs" not in os.path.basename(native_exe):
+                return ""
+            channels = []
+            for ch_idx, entry in active_channels.items():
+                addr_hex, v_type, path = entry
+                info = None
+                try:
+                    if (self.elf_db is not None
+                            and not str(path).startswith(("0x", "0X"))):
+                        info = self.elf_db.resolve(path)[1]
+                except Exception:
+                    info = None
+                width = 4
+                try:
+                    if info is not None:
+                        width = int(scalar_size(info) or 4)
+                except Exception:
+                    width = 4
+                channels.append({
+                    "ch_idx": int(ch_idx),
+                    "path": str(path),
+                    "name": str(path),
+                    "type": str(v_type),
+                    "addr": hex(int(str(addr_hex), 16)),
+                    "width": width,
+                })
+            if not channels:
+                return ""
+            rec_dir = os.path.join(os.path.dirname(self.db.path), "recordings")
+            os.makedirs(rec_dir, exist_ok=True)
+            session_id = str(getattr(self, "history_session_id", "session") or "session")
+            safe_session = "".join(
+                ch if ch.isalnum() or ch in "-_" else "_" for ch in session_id
+            )[:64]
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            recording_id = uuid.uuid4().hex
+            path = os.path.join(
+                rec_dir, f"{safe_session}_{stamp}_{recording_id}.mcraw"
+            )
+            elf_path = str(getattr(self.config, "elf_path", "") or "")
+            elf_sha = ""
+            if elf_path and os.path.isfile(elf_path):
+                try:
+                    with open(elf_path, "rb") as handle:
+                        elf_sha = hashlib.sha256(handle.read()).hexdigest()
+                except OSError:
+                    elf_sha = ""
+            try:
+                swd_khz = int(getattr(self.config, "adapter_speed_khz", 0) or 0) or 4000
+            except (TypeError, ValueError):
+                swd_khz = 4000
+            metadata = create_session_metadata(
+                path, session_id, self.db.active_profile_id, self.start_time,
+                channels, float(target_hz), swd_khz, elf_path, elf_sha,
+                backend="JLINK", engine_id="rust-native-v2", recording_id=recording_id,
+            )
+            self._active_raw_recording = {
+                "path": path,
+                "metadata": metadata,
+                "session_id": session_id,
+                "target_hz": float(target_hz),
+                "swd_khz": swd_khz,
+            }
+            return path
+        except Exception as exc:
+            self._active_raw_recording = None
+            self._history_write_failed(str(exc))
+            return ""
+
+    def _finalize_raw_recording(self, worker=None):
+        record = getattr(self, "_active_raw_recording", None)
+        paths = getattr(worker, "record_paths", None)
+        if paths is None:
+            paths = [getattr(worker, "record_path", "") or (record or {}).get("path")]
+        summary = None
+        recorded = 0
+        for path in paths:
+            if path and os.path.isfile(path):
+                summary = self._index_raw_recording(path)
+                if summary:
+                    recorded += summary["sample_count"]
+        if worker is not None and hasattr(worker, "integrity_stats"):
+            worker.integrity_stats["recorded_count"] = recorded
+        if paths and not recorded and getattr(worker, "integrity_stats", {}).get("rust_produced_count"):
+            self._history_write_failed("未能验证原始录波文件，请检查存储空间和文件权限")
+        if record and record["path"] in paths:
+            self._active_raw_recording = None
+        return summary
+
+    def _index_raw_recording(self, path):
+        summary = None
+        try:
+            reader = RawHistoryReader(path)
+            summary = reader.summary(verify_crc=True)
+            metadata = dict(reader.metadata or {})
+            expected = summary["produced_samples"]
+            # Avoid nesting the sidecar inside itself on repeated reads.
+            summary.pop("sidecar", None)
+            metadata.update({
+                "summary": summary,
+                "completed_at": time.time(),
+                "expected_samples": expected,
+                "recorded_samples": summary["sample_count"],
+                "saved_complete_ratio": (
+                    round(summary["sample_count"] / expected, 6) if expected else None
+                ),
+            })
+            write_sidecar(path, metadata)
+            session_id = str(metadata.get("session_id") or getattr(self, "history_session_id", ""))
+            footer = summary.get("footer") or {}
+            try:
+                self.db.register_raw_recording({
+                    "profile_id": metadata.get("profile_id", self.db.active_profile_id),
+                    "session_id": session_id,
+                    "path": path,
+                    "start_time": metadata.get("start_time_epoch", self.start_time),
+                    "wall_start": summary.get("start_wall", 0),
+                    "sample_count": summary["sample_count"],
+                    "channel_count": summary["channel_count"],
+                    "target_hz": metadata.get("target_hz", 0),
+                    "swd_khz": metadata.get("swd_khz", 0),
+                    "elf_path": metadata.get("elf_path", ""),
+                    "elf_sha256": metadata.get("elf_sha256", ""),
+                    "complete": summary["complete"],
+                    "gap_samples": summary["gap_samples"],
+                    "dropped_samples": footer.get("dropped_samples", 0),
+                    "file_size": summary["file_size"],
+                    "recorded_at": time.time(),
+                    "metadata": metadata,
+                })
+            except Exception as exc:
+                self._history_write_failed(str(exc))
+            self._last_raw_recording = summary
+            if not summary["complete"]:
+                message = (
+                    f"原始历史保存不完整：记录 {summary['sample_count']}/{expected or '?'} 组，"
+                    f"完整={summary['complete']}，缺口={summary['gap_samples']}，"
+                    f"丢弃={footer.get('dropped_samples', 0)}"
+                )
+                if hasattr(self, "lbl_status_text"):
+                    self.lbl_status_text.setToolTip(message)
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(self, "lbl_status_text"):
+                self.lbl_status_text.setToolTip(f"原始历史收尾失败：{exc}")
+        return summary
+
     def restart_sampling_thread(self):
         if getattr(self, 'elf_reload_in_progress', False): return
         if not self.stop_sampling_thread():
@@ -108,6 +289,7 @@ class _WindowSamplingMixin:
             if self.ch_addrs[index]
         }
         table_requests = list(getattr(self, "_sampling_table_requests", []) or [])
+        record_path = self._begin_raw_recording(active_channels, hz) if active_channels else ""
         if active_channels or table_requests:
             worker = HighSpeedSamplingWorker(
                 self.config,
@@ -118,6 +300,7 @@ class _WindowSamplingMixin:
                 self.jlink_lock,
                 getattr(self, "openocd_arbiter", None),
                 jlink_session=getattr(self, "jlink_session", None),
+                record_path=record_path,
             )
             self.worker = worker
             self._sampling_rate_hz = None
@@ -424,7 +607,10 @@ class _WindowSamplingMixin:
             self._sampling_pacing = None
         if not worker:
             return low_speed_stopped
-        stopped = worker.stop(wait_ms)
+        effective_wait = max(wait_ms, 2000) if getattr(worker, "record_path", "") else wait_ms
+        stopped = worker.stop(effective_wait)
+        if stopped:
+            self._finalize_raw_recording(worker)
         if not stopped:
             # Keep ownership until the blocked driver call returns.  This is
             # crucial: destroying a still-running QThread can crash Qt.
@@ -461,6 +647,8 @@ class _WindowSamplingMixin:
         return stopped
 
     def _forget_retired_worker(self, worker):
+        if getattr(worker, "record_path", ""):
+            self._finalize_raw_recording(worker)
         if worker in self.retired_workers:
             self.retired_workers.remove(worker)
         worker.deleteLater()

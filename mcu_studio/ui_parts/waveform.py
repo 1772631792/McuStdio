@@ -1095,7 +1095,7 @@ class WaveformPlot(QWidget):
         y_px = top + (y1 - y[:count]) * sy
         np.clip(x_px, left - 8.0, left + pw + 8.0, out=x_px)
         np.clip(y_px, top - 8.0, top + ph + 8.0, out=y_px)
-        path = arrayToQPath(x_px, y_px, connect="all", finiteCheck=False)
+        path = arrayToQPath(x_px, y_px, connect="finite", finiteCheck=True)
         curve._geom_key = key
         curve._path = path
         return path

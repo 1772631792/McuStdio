@@ -115,8 +115,8 @@ def main():
     def read_wave_packet():
         for block_start, block_size, buffer, _decoders in specs:
             result = reader(block_start, block_size, buffer)
-            if isinstance(result, int) and result not in (0, block_size):
-                raise RuntimeError(f"J-Link ReadMem error {result}")
+            if isinstance(result, int) and result != int(block_size):
+                raise RuntimeError(f"J-Link ReadMem short read: expected {block_size}, got {result}")
         packet = {}
         for _start, _size, buffer, decoders in specs:
             for ch_idx, offset, unpacker, kind, bit_size, bit_shift, signed in decoders:
@@ -135,8 +135,8 @@ def main():
     def read_table_bytes(address, size):
         buffer = ctypes.create_string_buffer(int(size))
         result = reader(int(address), int(size), buffer)
-        if isinstance(result, int) and result not in (0, int(size)):
-            raise RuntimeError(f"J-Link table ReadMem error {result}")
+        if isinstance(result, int) and result != int(size):
+            raise RuntimeError(f"J-Link table ReadMem short read: {result}")
         return buffer.raw[:int(size)]
 
     table_requests = []

@@ -37,6 +37,8 @@ REQUIRED_SOURCE_FILES = (
     # as a runtime ImportError inside the packaged EXE.
     PACKAGE_DIR / "ai_bridge.py",
     PACKAGE_DIR / "fast_sampler.py",
+    PACKAGE_DIR / "history_recording.py",
+    PACKAGE_DIR / "ui_parts" / "recording_browser.py",
     PACKAGE_DIR / "ui_parts" / "__init__.py",
     PACKAGE_DIR / "ui_parts" / "window" / "__init__.py",
     PROJECT_ROOT / "mcp" / "__init__.py",
@@ -163,8 +165,9 @@ def build_native_samplers() -> None:
     if rustc:
         temp_rs = runtime_dir / f"fast_sampler_rs.build-{os.getpid()}.exe"
         run_command([
-            rustc, "--edition", "2021", "-O", "-C", "panic=abort",
-            "-C", "debuginfo=0", "-C", "strip=symbols",
+            rustc, "--edition", "2021",
+            "-C", "opt-level=3", "-C", "lto=fat", "-C", "codegen-units=1",
+            "-C", "panic=abort", "-C", "debuginfo=0", "-C", "strip=symbols",
             str(rust_source), "-o", str(temp_rs),
         ], os.environ.copy())
         _install_native_binary(temp_rs, rust_output)
